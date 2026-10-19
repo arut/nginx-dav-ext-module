@@ -14,6 +14,7 @@
 
 typedef struct {
     const xmlChar *prefix;
+    const xmlChar *namespace;
     const xmlChar *name;
     const xmlChar *value;
     int     value_len;
@@ -61,11 +62,18 @@ void ngx_http_dav_ext_proppatch_handler(ngx_http_request_t *r)
                    "http dav_ext proppatch handler");
 
     ngx_memzero(&xctx, sizeof(ngx_http_dav_ext_propatch_xml_ctx_t));
-    xctx.properties = ngx_array_create(r->pool,INIT_PROP_COUNT*2,
+    xctx.properties = ngx_array_create(r->pool, INIT_PROP_COUNT * 2,
                       sizeof(ngx_http_dav_ext_propatch_property_t));
-    xctx.namespaces = ngx_array_create(r->pool,3,
+    xctx.namespaces = ngx_array_create(r->pool, 3,
                       sizeof(ngx_http_dav_ext_propatch_namespace_t));
     xctx.request = r;
+
+    if (xctx.properties == NULL || xctx.namespaces == NULL) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "ngx_array_create() failed");
+        ngx_http_finalize_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
+        return;
+    }
 
     ngx_memzero(&sax, sizeof(xmlSAXHandler));
     sax.initialized = XML_SAX2_MAGIC;
@@ -89,7 +97,8 @@ void ngx_http_dav_ext_proppatch_handler(ngx_http_request_t *r)
                           "PROPPATCH client body is in file, "
                           "you may want to increase client_body_buffer_size");
             xmlFreeParserCtxt(pctx);
-            ngx_http_finalize_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
+            ngx_http_finalize_request(r,
+                                      NGX_HTTP_REQUEST_ENTITY_TOO_LARGE);
             return;
         }
 
@@ -135,6 +144,16 @@ void  ngx_http_dav_ext_proppatch_add_namespace ( ngx_array_t *namespaces,
         return;
     }
 
+    /*
+     * The "D" prefix bound to "DAV:" is already declared statically on the
+     * multistatus root element; registering it again would produce a
+     * duplicate xmlns:D attribute and thus malformed XML.
+     */
+
+    if (ngx_strcmp(prefix, "D") == 0 && ngx_strcmp(namespace, "DAV:") == 0) {
+        return;
+    }
+
     namespace_array = namespaces->elts;
 
     for (i = 0; i < namespaces->nelts; i++) {
@@ -162,14 +181,22 @@ void ngx_http_dav_ext_proppatch_invert_node(
                             const xmlChar* namespace )
 {
     ngx_http_dav_ext_proppatch_add_namespace ( xctx->namespaces, prefix, namespace );
-    if ( (xctx->nodes & NGX_HTTP_DAV_EXT_PROP) && ngx_strcmp(xctx->current_property->name,fieldname) != 0 ) {
+
+    if ( (xctx->nodes & NGX_HTTP_DAV_EXT_PROP) && xctx->current_property != NULL
+         && ngx_strcmp(xctx->current_property->name,fieldname) != 0 ) {
         return;
     }
     if ( xctx->nodes & NGX_HTTP_DAV_EXT_NODE_PROP && ngx_strcmp(fieldname, "prop") != 0 ) {
       if ( (xctx->nodes & NGX_HTTP_DAV_EXT_PROP) == 0 ) {
         xctx->current_property = ngx_array_push(xctx->properties );
+        if (xctx->current_property == NULL) {
+            ngx_log_error(NGX_LOG_ERR, xctx->request->connection->log, 0,
+                          "ngx_array_push() failed");
+            return;
+        }
         xctx->current_property->name = fieldname;
         xctx->current_property->prefix = prefix;
+        xctx->current_property->namespace = namespace;
         xctx->current_property->value = NULL;
         xctx->current_property->value_len = 0;
       }
@@ -188,7 +215,7 @@ void ngx_http_dav_ext_proppatch_invert_node(
           xctx->nodes ^= NGX_HTTP_DAV_EXT_NODE_SET_REMOVE;
       }
     }
-    if ( xctx->nodes == 0 ) {
+    if ( xctx->nodes == 0 || xctx->nodes == NGX_HTTP_DAV_EXT_NODE_PROPUPDATE ) {
       if (ngx_strcmp(fieldname, "propertyupdate") == 0) {
           xctx->nodes ^= NGX_HTTP_DAV_EXT_NODE_PROPUPDATE;
       }
@@ -231,6 +258,28 @@ ngx_http_dav_ext_proppatch_xml_end(void *data, const xmlChar *localname,
 {
     ngx_http_dav_ext_propatch_xml_ctx_t *xctx = data;
     ngx_http_dav_ext_proppatch_invert_node( xctx, prefix, localname, uri);
+}
+
+
+static const xmlChar *
+ngx_http_dav_ext_proppatch_prop_prefix(ngx_http_dav_ext_propatch_property_t *prop)
+{
+    if (prop->prefix) {
+        return prop->prefix;
+    }
+
+    /*
+     * Unprefixed properties in the DAV: namespace map to the "D" prefix,
+     * which is always declared on the multistatus root element. Properties
+     * in other namespaces are emitted without a prefix (their propstat is
+     * a hardcoded 403 anyway); the response must above all stay well-formed.
+     */
+
+    if (prop->namespace && ngx_strcmp(prop->namespace, "DAV:") == 0) {
+        return (const xmlChar *) "D";
+    }
+
+    return NULL;
 }
 
 
@@ -279,10 +328,11 @@ ngx_http_dav_ext_proppatch_create_propstats(ngx_http_request_t *r,
     static u_char tail[] =
         "</D:response>";
 
-    ngx_int_t size = ngx_strlen(multi_head)
+    size_t size = ngx_strlen(multi_head)
                 + ngx_strlen(multi_head_end)
                 + ngx_strlen(head)
                 + r->uri.len
+                + ngx_escape_html(NULL, r->uri.data, r->uri.len)
                 + ngx_strlen(head_end)
                 + ngx_strlen(tail)
                 + ngx_strlen(multi_tail)
@@ -292,17 +342,29 @@ ngx_http_dav_ext_proppatch_create_propstats(ngx_http_request_t *r,
      ngx_http_dav_ext_propatch_namespace_t *nsp = &namesps[i];
      size += ngx_strlen(xlmns)
            + ngx_strlen(nsp->prefix)
+           + ngx_escape_html(NULL, (u_char *) nsp->prefix,
+                             ngx_strlen(nsp->prefix))
            + ngx_strlen(nsp_assign)
            + ngx_strlen(nsp->namespace)
+           + ngx_escape_html(NULL, (u_char *) nsp->namespace,
+                             ngx_strlen(nsp->namespace))
            + ngx_strlen(xmlns_end);
    }
 
    for (unsigned int i = 0; i< properties->nelts; i++) {
      ngx_http_dav_ext_propatch_property_t *prop = &props[i];
+     const xmlChar                     *prefix;
+
+     prefix = ngx_http_dav_ext_proppatch_prop_prefix(prop);
+
      size += ngx_strlen(propstat)
-           + ngx_strlen(prop->prefix)
-           + 1
+           + (prefix ? ngx_strlen(prefix)
+                     + ngx_escape_html(NULL, (u_char *) prefix,
+                                       ngx_strlen(prefix))
+                     + 1 : 0)
            + ngx_strlen(prop->name)
+           + ngx_escape_html(NULL, (u_char *) prop->name,
+                             ngx_strlen(prop->name))
            + ngx_strlen(propstat_end);
    }
 
@@ -311,35 +373,45 @@ ngx_http_dav_ext_proppatch_create_propstats(ngx_http_request_t *r,
      return NULL;
    }
 
-   void* dst = buffer;
+   u_char *dst = (u_char *) buffer;
 
    dst = ngx_copy(dst,multi_head, ngx_strlen(multi_head));
    for (unsigned int i = 0; i< namespaces->nelts; i++) {
      ngx_http_dav_ext_propatch_namespace_t *nsp = &namesps[i];
      dst = ngx_copy(dst, xlmns, ngx_strlen(xlmns));
-     dst = ngx_copy(dst, nsp->prefix, ngx_strlen(nsp->prefix));
+     dst = (u_char *) ngx_escape_html(dst, (u_char *) nsp->prefix,
+                                      ngx_strlen(nsp->prefix));
      dst = ngx_copy(dst, nsp_assign, ngx_strlen(nsp_assign));
-     dst = ngx_copy(dst, nsp->namespace, ngx_strlen(nsp->namespace));
+     dst = (u_char *) ngx_escape_html(dst, (u_char *) nsp->namespace,
+                                      ngx_strlen(nsp->namespace));
      dst = ngx_copy(dst, xmlns_end, ngx_strlen(xmlns_end));
    }
 
    dst = ngx_copy(dst,multi_head_end, ngx_strlen(multi_head_end));
    dst = ngx_copy(dst,head, ngx_strlen(head));
-   dst = ngx_copy(dst,r->uri.data, r->uri.len);
+   dst = (u_char *) ngx_escape_html(dst, r->uri.data, r->uri.len);
    dst = ngx_copy(dst,head_end, ngx_strlen(head_end));
 
    for (unsigned int i = 0 ; i < properties->nelts; i++) {
      ngx_http_dav_ext_propatch_property_t *prop = &props[i];
+     const xmlChar                     *prefix;
+
+     prefix = ngx_http_dav_ext_proppatch_prop_prefix(prop);
+
      dst = ngx_copy(dst,propstat, ngx_strlen(propstat));
-     dst = ngx_copy(dst,prop->prefix, ngx_strlen(prop->prefix));
-     dst = ngx_copy(dst,":", 1);
-     dst = ngx_copy(dst,prop->name, ngx_strlen(prop->name));
+     if (prefix) {
+       dst = (u_char *) ngx_escape_html(dst, (u_char *) prefix,
+                                        ngx_strlen(prefix));
+       dst = ngx_copy(dst,":", 1);
+     }
+     dst = (u_char *) ngx_escape_html(dst, (u_char *) prop->name,
+                                      ngx_strlen(prop->name));
      dst = ngx_copy(dst,propstat_end, ngx_strlen(propstat_end));
    }
 
    dst = ngx_copy(dst,tail, ngx_strlen(tail));
    dst = ngx_copy(dst,multi_tail, ngx_strlen(multi_tail));
-   dst = ngx_copy(dst,"\0", 1);
+   *dst = '\0';
    return buffer;
 }
 

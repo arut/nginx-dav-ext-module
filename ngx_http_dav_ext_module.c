@@ -11,7 +11,7 @@
 #include "ngx_http_dav_ext_module.h"
 
 
-#define NGX_HTTP_DAV_EXT_OFF                      2
+#define NGX_HTTP_DAV_EXT_OFF                      0x10000
 
 #define NGX_HTTP_DAV_EXT_PREALLOCATE              50
 
@@ -217,7 +217,8 @@ ngx_http_dav_ext_precontent_handler(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
-    if (r->method & (NGX_HTTP_PUT|NGX_HTTP_DELETE|NGX_HTTP_MKCOL|NGX_HTTP_MOVE))
+    if (r->method & (NGX_HTTP_PUT|NGX_HTTP_DELETE|NGX_HTTP_MKCOL|NGX_HTTP_MOVE
+                     |NGX_HTTP_PROPPATCH))
     {
         delete_lock = (r->method & (NGX_HTTP_DELETE|NGX_HTTP_MOVE)) ? 1 : 0;
 
@@ -237,7 +238,16 @@ ngx_http_dav_ext_precontent_handler(ngx_http_request_t *r)
         uri.len = dest->value.len;
 
         if (ngx_http_dav_ext_strip_uri(r, &uri) != NGX_OK) {
-            return NGX_DECLINED;
+
+            /*
+             * Reject rather than skip: declining here would bypass the
+             * lock verification for any destination the core dav module
+             * still accepts (e.g. due to prefix host matching).
+             * Cross-host destinations are not supported anyway and are
+             * rejected by the core module as well.
+             */
+
+            return NGX_HTTP_BAD_REQUEST;
         }
 
         rc = ngx_http_dav_ext_verify_lock(r, &uri, 0);
@@ -254,7 +264,11 @@ static ngx_int_t
 ngx_http_dav_ext_strip_uri(ngx_http_request_t *r, ngx_str_t *uri)
 {
     u_char  *p, *last, *host;
-    size_t   len;
+    size_t   len, prefix;
+
+    if (uri->len == 0) {
+        goto failed;
+    }
 
     if (uri->data[0] == '/') {
         ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
@@ -268,43 +282,76 @@ ngx_http_dav_ext_strip_uri(ngx_http_request_t *r, ngx_str_t *uri)
         goto failed;
     }
 
+    prefix = sizeof("http://") - 1;
+
 #if (NGX_HTTP_SSL)
 
     if (r->connection->ssl) {
-        if (ngx_strncmp(uri->data, "https://", sizeof("https://") - 1) != 0) {
+        prefix = sizeof("https://") - 1;
+    }
+
+#endif
+
+    /* make sure the value is long enough before comparing anything */
+
+    if (uri->len < prefix + len) {
+        goto failed;
+    }
+
+#if (NGX_HTTP_SSL)
+
+    if (r->connection->ssl) {
+        if (ngx_strncmp(uri->data, "https://", prefix) != 0) {
             goto failed;
         }
-
-        host = uri->data + sizeof("https://") - 1;
 
     } else
 #endif
     {
-        if (ngx_strncmp(uri->data, "http://", sizeof("http://") - 1) != 0) {
+        if (ngx_strncmp(uri->data, "http://", prefix) != 0) {
             goto failed;
         }
-
-        host = uri->data + sizeof("http://") - 1;
     }
 
-    if (ngx_strncmp(host, r->headers_in.server.data, len) != 0) {
+    host = uri->data + prefix;
+
+    if (ngx_strncasecmp(host, r->headers_in.server.data, len) != 0) {
         goto failed;
     }
 
     last = uri->data + uri->len;
+    p = host + len;
 
-    for (p = host + len; p != last; p++) {
-        if (*p == '/') {
-            ngx_log_debug3(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                           "http dav_ext strip uri \"%V\" \"%*s\"",
-                           uri, last - p, p);
-
-            uri->data = p;
-            uri->len = last - p;
-
-            return NGX_OK;
-        }
+    if (p == last) {
+        goto failed;
     }
+
+    if (*p == ':') {
+
+        /* skip an optional port */
+
+        for (p++; p != last && *p >= '0' && *p <= '9'; p++) { /* void */ }
+    }
+
+    if (p == last || *p != '/') {
+
+        /*
+         * The host must be followed by '/', an optional ":port" or the end
+         * of the value; anything else (e.g. "example.com.evil.com") is a
+         * different host and must not be treated as a local URI.
+         */
+
+        goto failed;
+    }
+
+    ngx_log_debug3(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                   "http dav_ext strip uri \"%V\" \"%*s\"",
+                   uri, last - p, p);
+
+    uri->data = p;
+    uri->len = last - p;
+
+    return NGX_OK;
 
 failed:
 
@@ -384,16 +431,26 @@ ngx_http_dav_ext_lock_lookup(ngx_http_request_t *r,
 
     now = ngx_time();
 
-    while (!ngx_queue_empty(&lock->sh->queue)) {
-        q = ngx_queue_head(&lock->sh->queue);
+    /*
+     * Sweep all expired nodes.  The queue is normally ordered by expire
+     * time, but do not rely on that: after a reload with a changed
+     * "timeout=" value the order may be violated.
+     */
+
+    for (q = ngx_queue_head(&lock->sh->queue);
+         q != ngx_queue_sentinel(&lock->sh->queue);
+         /* void */)
+    {
+        ngx_queue_t  *next = ngx_queue_next(q);
+
         node = (ngx_http_dav_ext_node_t *) q;
 
-        if (node->expire >= now) {
-            break;
+        if (node->expire < now) {
+            ngx_queue_remove(q);
+            ngx_slab_free_locked(lock->shpool, node);
         }
 
-        ngx_queue_remove(q);
-        ngx_slab_free_locked(lock->shpool, node);
+        q = next;
     }
 
     for (q = ngx_queue_head(&lock->sh->queue);
@@ -635,7 +692,8 @@ ngx_http_dav_ext_propfind_handler(ngx_http_request_t *r)
                           "PROPFIND client body is in file, "
                           "you may want to increase client_body_buffer_size");
             xmlFreeParserCtxt(pctx);
-            ngx_http_finalize_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
+            ngx_http_finalize_request(r,
+                                      NGX_HTTP_REQUEST_ENTITY_TOO_LARGE);
             return;
         }
 
@@ -1222,7 +1280,8 @@ ngx_http_dav_ext_lock_handler(ngx_http_request_t *r)
 
     last = ngx_http_map_uri_to_path(r, &path, &root, 0);
     if (last == NULL) {
-        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        rc = NGX_HTTP_INTERNAL_SERVER_ERROR;
+        goto rollback;
     }
 
     *last = '\0';
@@ -1252,13 +1311,15 @@ ngx_http_dav_ext_lock_handler(ngx_http_request_t *r)
 
             ngx_log_error(NGX_LOG_ERR, r->connection->log, ngx_errno,
                           ngx_open_file_n " \"%s\" failed", path.data);
-            return NGX_HTTP_CONFLICT;
+            rc = NGX_HTTP_CONFLICT;
+            goto rollback;
         }
 
         if (ngx_close_file(fd) == NGX_FILE_ERROR) {
             ngx_log_error(NGX_LOG_ALERT, r->connection->log, ngx_errno,
                           ngx_close_file_n " \"%s\" failed", path.data);
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+            rc = NGX_HTTP_INTERNAL_SERVER_ERROR;
+            goto rollback;
         }
 
         status = NGX_HTTP_CREATED;
@@ -1266,6 +1327,20 @@ ngx_http_dav_ext_lock_handler(ngx_http_request_t *r)
 
     return ngx_http_dav_ext_lock_response(r, status, lock->timeout, depth,
                                           new_token);
+
+rollback:
+
+    /*
+     * The lock node was already queued above; remove it again so a failed
+     * LOCK request never leaves a stale lock behind.
+     */
+
+    ngx_shmtx_lock(&lock->shpool->mutex);
+    ngx_queue_remove(&node->queue);
+    ngx_slab_free_locked(lock->shpool, node);
+    ngx_shmtx_unlock(&lock->shpool->mutex);
+
+    return rc;
 }
 
 
@@ -1363,6 +1438,10 @@ ngx_http_dav_ext_unlock_handler(ngx_http_request_t *r)
 
     token = ngx_http_dav_ext_lock_token(r);
 
+    if (token == 0) {
+        return NGX_HTTP_BAD_REQUEST;
+    }
+
     dlcf = ngx_http_get_module_loc_conf(r, ngx_http_dav_ext_module);
     lock = dlcf->shm_zone->data;
 
@@ -1372,7 +1451,7 @@ ngx_http_dav_ext_unlock_handler(ngx_http_request_t *r)
 
     if (node == NULL || node->token != token) {
         ngx_shmtx_unlock(&lock->shpool->mutex);
-        return NGX_HTTP_NO_CONTENT;
+        return NGX_HTTP_CONFLICT;
     }
 
     ngx_queue_remove(&node->queue);
@@ -2154,6 +2233,14 @@ ngx_http_dav_ext_lock(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
             shm_zone = ngx_shared_memory_add(cf, &s, 0,
                                              &ngx_http_dav_ext_module);
             if (shm_zone == NULL) {
+                return NGX_CONF_ERROR;
+            }
+
+            if (shm_zone->init == NULL) {
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                   "unknown dav_ext lock zone \"%V\", "
+                                   "it must be defined with "
+                                   "\"dav_ext_lock_zone\" first", &s);
                 return NGX_CONF_ERROR;
             }
 
