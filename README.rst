@@ -2,7 +2,7 @@
 nginx-dav-ext-module
 ********************
 
-nginx_ WebDAV_ PROPFIND,OPTIONS,LOCK,UNLOCK support.
+nginx_ WebDAV_ PROPFIND,PROPPATCH,OPTIONS,LOCK,UNLOCK support.
 
 .. contents::
 
@@ -62,8 +62,10 @@ The module tests require standard nginx-tests_ and Perl ``HTTP::DAV`` library.
 Locking
 =======
 
-- Only the exclusive write locks are supported, which is the only type of locks
-  described in the WebDAV_ specification.
+- Exclusive and shared write locks are supported.
+
+- The "If" header is evaluated for all methods that modify resources.
+  "If-Match" and "If-None-Match" are evaluated for these methods as well.
 
 - All currently held locks are kept in a list.
   Checking if an object is constrained by a lock requires O(n) operations.
@@ -79,11 +81,15 @@ dav_ext_methods
 ---------------
 
 ========== ====
-*Syntax:*  ``dav_ext_methods [PROPFIND] [OPTIONS] [LOCK] [UNLOCK]``
+*Syntax:*  ``dav_ext_methods [PROPFIND] [PROPPATCH] [OPTIONS] [LOCK] [UNLOCK]``
 *Context:* http, server, location
 ========== ====
 
 Enables support for the specified WebDAV methods in the current scope.
+
+PROPPATCH does not store properties.
+The request is validated and every property it names is reported as
+``403 Forbidden`` in a ``207 Multi-Status`` response.
 
 dav_ext_lock_zone
 -----------------
