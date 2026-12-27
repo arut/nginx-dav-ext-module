@@ -2,7 +2,7 @@
 nginx-dav-ext-module
 ********************
 
-nginx_ WebDAV_ PROPFIND,OPTIONS,LOCK,UNLOCK support.
+nginx_ WebDAV_ PROPFIND,PROPPATCH,OPTIONS,LOCK,UNLOCK support.
 
 .. contents::
 
@@ -79,11 +79,15 @@ dav_ext_methods
 ---------------
 
 ========== ====
-*Syntax:*  ``dav_ext_methods [PROPFIND] [OPTIONS] [LOCK] [UNLOCK]``
+*Syntax:*  ``dav_ext_methods [PROPFIND] [PROPPATCH] [OPTIONS] [LOCK] [UNLOCK]``
 *Context:* http, server, location
 ========== ====
 
 Enables support for the specified WebDAV methods in the current scope.
+
+PROPPATCH does not store properties.
+The request is validated and every property it names is reported as
+``403 Forbidden`` in a ``207 Multi-Status`` response.
 
 dav_ext_lock_zone
 -----------------

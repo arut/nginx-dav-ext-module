@@ -7,22 +7,21 @@
 #define NGX_HTTP_DAV_EXT_NODE_PROPUPDATE 0x01
 #define NGX_HTTP_DAV_EXT_NODE_SET_REMOVE 0x02
 #define NGX_HTTP_DAV_EXT_NODE_PROP       0x04
-#define NGX_HTTP_DAV_EXT_PROP            0x08
 
 #define INIT_PROP_COUNT 20
+#define MAX_PROP_COUNT  256
 
 
 typedef struct {
     const xmlChar *namespace;
     const xmlChar *name;
-    const xmlChar *value;
-    int     value_len;
 } ngx_http_dav_ext_propatch_property_t;
 
 typedef struct {
     ngx_http_dav_ext_xml_base_t         base;       /* must be first */
-    ngx_int_t                          nodes;
-    ngx_http_dav_ext_propatch_property_t *current_property;
+    ngx_uint_t                          nodes;
+    ngx_uint_t                          level;
+    ngx_int_t                           error;
     ngx_array_t                        *properties;
     ngx_http_request_t                 *request;
 } ngx_http_dav_ext_propatch_xml_ctx_t;
@@ -35,23 +34,42 @@ static void ngx_http_dav_ext_proppatch_xml_end(void *data,
     const xmlChar *localname, const xmlChar *prefix, const xmlChar *uri);
 static ngx_int_t ngx_http_dav_ext_proppatch(ngx_http_request_t *r,
     char* propstats);
-static void ngx_http_dav_ext_proppatch_invert_node( ngx_http_dav_ext_propatch_xml_ctx_t *xctx,
-    const xmlChar* fieldname, const xmlChar * namespace );
-static void ngx_http_dav_ext_proppatch_parse_property( void *data,
-    const xmlChar* content , int len);
 static char *ngx_http_dav_ext_proppatch_create_propstats(ngx_http_request_t *r,
     ngx_array_t* properties);
 
 void ngx_http_dav_ext_proppatch_handler(ngx_http_request_t *r)
 {
+    size_t                                root;
     ngx_buf_t                            *b;
+    ngx_err_t                             err;
+    ngx_str_t                             path;
     ngx_chain_t                          *cl;
+    ngx_file_info_t                       fi;
     xmlSAXHandler                         sax;
     xmlParserCtxtPtr                      pctx;
     ngx_http_dav_ext_propatch_xml_ctx_t   xctx;
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "http dav_ext proppatch handler");
+
+    if (ngx_http_map_uri_to_path(r, &path, &root, 0) == NULL) {
+        ngx_http_finalize_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
+        return;
+    }
+
+    if (ngx_file_info(path.data, &fi) == NGX_FILE_ERROR) {
+        err = ngx_errno;
+
+        if (err == NGX_ENOENT || err == NGX_ENOTDIR) {
+            ngx_http_finalize_request(r, NGX_HTTP_NOT_FOUND);
+            return;
+        }
+
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, err,
+                      ngx_file_info_n " \"%s\" failed", path.data);
+        ngx_http_finalize_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
+        return;
+    }
 
     ngx_memzero(&xctx, sizeof(ngx_http_dav_ext_propatch_xml_ctx_t));
     xctx.properties = ngx_array_create(r->pool, INIT_PROP_COUNT * 2,
@@ -70,7 +88,6 @@ void ngx_http_dav_ext_proppatch_handler(ngx_http_request_t *r)
     sax.internalSubset = ngx_http_dav_ext_xml_doctype;
     sax.startElementNs = ngx_http_dav_ext_proppatch_xml_start;
     sax.endElementNs = ngx_http_dav_ext_proppatch_xml_end;
-    sax.characters = ngx_http_dav_ext_proppatch_parse_property;
 
     pctx = xmlCreatePushParserCtxt(&sax, &xctx, NULL, 0, NULL);
     if (pctx == NULL) {
@@ -106,14 +123,29 @@ void ngx_http_dav_ext_proppatch_handler(ngx_http_request_t *r)
             continue;
         }
 
-        if (xmlParseChunk(pctx, (const char *) b->pos, b->last - b->pos,
-                          b->last_buf)) {
+        if (xmlParseChunk(pctx, (const char *) b->pos, b->last - b->pos, 0)) {
             ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                           "xmlParseChunk() failed");
             xmlFreeParserCtxt(pctx);
             ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
             return;
         }
+    }
+
+    /* also detects empty and truncated bodies */
+
+    if (xmlParseChunk(pctx, NULL, 0, 1)) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "PROPPATCH client body is not well-formed XML");
+        xmlFreeParserCtxt(pctx);
+        ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
+        return;
+    }
+
+    if (xctx.error) {
+        xmlFreeParserCtxt(pctx);
+        ngx_http_finalize_request(r, xctx.error);
+        return;
     }
 
     char *propstats = ngx_http_dav_ext_proppatch_create_propstats(r,
@@ -133,78 +165,80 @@ void ngx_http_dav_ext_proppatch_handler(ngx_http_request_t *r)
     ngx_http_finalize_request(r, ngx_http_dav_ext_proppatch(r, propstats));
 }
 
-void ngx_http_dav_ext_proppatch_invert_node(
-                            ngx_http_dav_ext_propatch_xml_ctx_t *xctx,
-                            const xmlChar* fieldname,
-                            const xmlChar* namespace )
-{
-    if ( (xctx->nodes & NGX_HTTP_DAV_EXT_PROP) && xctx->current_property != NULL
-         && ngx_strcmp(xctx->current_property->name,fieldname) != 0 ) {
-        return;
-    }
-    if ( xctx->nodes & NGX_HTTP_DAV_EXT_NODE_PROP && ngx_strcmp(fieldname, "prop") != 0 ) {
-      if ( (xctx->nodes & NGX_HTTP_DAV_EXT_PROP) == 0 ) {
-        xctx->current_property = ngx_array_push(xctx->properties );
-        if (xctx->current_property == NULL) {
-            ngx_log_error(NGX_LOG_ERR, xctx->request->connection->log, 0,
-                          "ngx_array_push() failed");
-            return;
-        }
-        xctx->current_property->name = fieldname;
-        xctx->current_property->namespace = namespace;
-        xctx->current_property->value = NULL;
-        xctx->current_property->value_len = 0;
-      }
-      xctx->nodes ^= NGX_HTTP_DAV_EXT_PROP;
-    }
-    if ( xctx->nodes & NGX_HTTP_DAV_EXT_NODE_SET_REMOVE ) {
-      if ( ngx_strcmp(fieldname, "prop") == 0 ){
-        xctx->nodes ^= NGX_HTTP_DAV_EXT_NODE_PROP;
-      }
-    }
-    if ( xctx->nodes & NGX_HTTP_DAV_EXT_NODE_PROPUPDATE ) {
-      if (ngx_strcmp(fieldname, "set") == 0) {
-          xctx->nodes ^= NGX_HTTP_DAV_EXT_NODE_SET_REMOVE;
-      }
-      else if (ngx_strcmp(fieldname, "remove") == 0) {
-          xctx->nodes ^= NGX_HTTP_DAV_EXT_NODE_SET_REMOVE;
-      }
-    }
-    if ( xctx->nodes == 0 || xctx->nodes == NGX_HTTP_DAV_EXT_NODE_PROPUPDATE ) {
-      if (ngx_strcmp(fieldname, "propertyupdate") == 0) {
-          xctx->nodes ^= NGX_HTTP_DAV_EXT_NODE_PROPUPDATE;
-      }
-    }
-}
-
 void
 ngx_http_dav_ext_proppatch_xml_start(void *data, const xmlChar *localname,
     const xmlChar *prefix, const xmlChar *uri, int nb_namespaces,
     const xmlChar **namespaces, int nb_attributes, int nb_defaulted,
     const xmlChar **attributes)
 {
-    ngx_http_dav_ext_propatch_xml_ctx_t *xctx = data;
-    ngx_http_dav_ext_proppatch_invert_node( xctx, localname, uri);
-}
+    ngx_uint_t                            dav;
+    ngx_http_dav_ext_propatch_property_t *prop;
+    ngx_http_dav_ext_propatch_xml_ctx_t  *xctx = data;
 
-void ngx_http_dav_ext_proppatch_parse_property( void *data,
-    const xmlChar* content , int len)
-{
-    u_char                              *copy;
-    ngx_http_dav_ext_propatch_xml_ctx_t *xctx = data;
+    dav = (uri != NULL && ngx_strcmp(uri, "DAV:") == 0);
 
-    if (xctx->current_property == NULL) {
-        return;
+    /*
+     * The meaning of an element depends on its level only, so property names
+     * and values may contain elements named "prop", "set" and so on.
+     */
+
+    switch (++xctx->level) {
+
+    case 1:
+        if (dav && ngx_strcmp(localname, "propertyupdate") == 0) {
+            xctx->nodes |= NGX_HTTP_DAV_EXT_NODE_PROPUPDATE;
+            break;
+        }
+
+        ngx_log_error(NGX_LOG_ERR, xctx->request->connection->log, 0,
+                      "PROPPATCH root element is not DAV:propertyupdate");
+        xctx->error = NGX_HTTP_BAD_REQUEST;
+        break;
+
+    case 2:
+        if ((xctx->nodes & NGX_HTTP_DAV_EXT_NODE_PROPUPDATE) && dav
+            && (ngx_strcmp(localname, "set") == 0
+                || ngx_strcmp(localname, "remove") == 0))
+        {
+            xctx->nodes |= NGX_HTTP_DAV_EXT_NODE_SET_REMOVE;
+        }
+
+        break;
+
+    case 3:
+        if ((xctx->nodes & NGX_HTTP_DAV_EXT_NODE_SET_REMOVE) && dav
+            && ngx_strcmp(localname, "prop") == 0)
+        {
+            xctx->nodes |= NGX_HTTP_DAV_EXT_NODE_PROP;
+        }
+
+        break;
+
+    case 4:
+        if (!(xctx->nodes & NGX_HTTP_DAV_EXT_NODE_PROP) || xctx->error) {
+            break;
+        }
+
+        if (xctx->properties->nelts == MAX_PROP_COUNT) {
+            ngx_log_error(NGX_LOG_ERR, xctx->request->connection->log, 0,
+                          "too many properties in PROPPATCH request");
+            xctx->error = NGX_HTTP_BAD_REQUEST;
+            break;
+        }
+
+        prop = ngx_array_push(xctx->properties);
+        if (prop == NULL) {
+            xctx->error = NGX_HTTP_INTERNAL_SERVER_ERROR;
+            break;
+        }
+
+        /* the strings are valid until the XML parser is freed */
+
+        prop->name = localname;
+        prop->namespace = uri;
+
+        break;
     }
-
-    copy = ngx_pnalloc(xctx->request->pool, len);
-    if (copy == NULL) {
-        return;
-    }
-
-    ngx_memcpy(copy, content, len);
-    xctx->current_property->value = copy;
-    xctx->current_property->value_len = len;
 }
 
 void
@@ -212,7 +246,17 @@ ngx_http_dav_ext_proppatch_xml_end(void *data, const xmlChar *localname,
     const xmlChar *prefix, const xmlChar *uri)
 {
     ngx_http_dav_ext_propatch_xml_ctx_t *xctx = data;
-    ngx_http_dav_ext_proppatch_invert_node( xctx, localname, uri);
+
+    switch (xctx->level--) {
+
+    case 2:
+        xctx->nodes &= ~NGX_HTTP_DAV_EXT_NODE_SET_REMOVE;
+        break;
+
+    case 3:
+        xctx->nodes &= ~NGX_HTTP_DAV_EXT_NODE_PROP;
+        break;
+    }
 }
 
 

@@ -605,8 +605,15 @@ ngx_http_dav_ext_content_handler(ngx_http_request_t *r)
 
         /* XXX */
         ngx_str_set(&h->key, "Allow");
-        ngx_str_set(&h->value,
-           "GET,HEAD,PUT,DELETE,MKCOL,COPY,MOVE,PROPFIND,OPTIONS,LOCK,UNLOCK,PROPPATCH");
+
+        if (dlcf->methods & NGX_HTTP_PROPPATCH) {
+            ngx_str_set(&h->value, "GET,HEAD,PUT,DELETE,MKCOL,COPY,MOVE,"
+                                   "PROPFIND,PROPPATCH,OPTIONS,LOCK,UNLOCK");
+        } else {
+            ngx_str_set(&h->value, "GET,HEAD,PUT,DELETE,MKCOL,COPY,MOVE,"
+                                   "PROPFIND,OPTIONS,LOCK,UNLOCK");
+        }
+
         h->hash = 1;
 
         r->headers_out.status = NGX_HTTP_OK;
@@ -728,15 +735,23 @@ ngx_http_dav_ext_propfind_handler(ngx_http_request_t *r)
 
         len += b->last - b->pos;
 
-        if (xmlParseChunk(pctx, (const char *) b->pos, b->last - b->pos,
-                          b->last_buf))
-        {
+        if (xmlParseChunk(pctx, (const char *) b->pos, b->last - b->pos, 0)) {
             ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                           "xmlParseChunk() failed");
             xmlFreeParserCtxt(pctx);
             ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
             return;
         }
+    }
+
+    /* also detects truncated bodies; an empty body is valid */
+
+    if (len && xmlParseChunk(pctx, NULL, 0, 1)) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "PROPFIND client body is not well-formed XML");
+        xmlFreeParserCtxt(pctx);
+        ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
+        return;
     }
 
     xmlFreeParserCtxt(pctx);
