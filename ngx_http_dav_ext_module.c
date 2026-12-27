@@ -15,11 +15,14 @@
 
 #define NGX_HTTP_DAV_EXT_PREALLOCATE              50
 
+/*
+ * The list of unknown properties is repeated for every resource in a PROPFIND
+ * response, so its size has to be limited.
+ */
+#define NGX_HTTP_DAV_EXT_MAX_MISSING              16384
+
 #define NGX_HTTP_DAV_EXT_NODE_PROPFIND            0x01
 #define NGX_HTTP_DAV_EXT_NODE_PROP                0x02
-#define NGX_HTTP_DAV_EXT_NODE_PROPNAME            0x04
-#define NGX_HTTP_DAV_EXT_NODE_ALLPROP             0x08
-#define NGX_HTTP_DAV_EXT_NODE_PROPPATCH           0x10
 
 #define NGX_HTTP_DAV_EXT_PROP_DISPLAYNAME         0x01
 #define NGX_HTTP_DAV_EXT_PROP_GETCONTENTLENGTH    0x02
@@ -27,6 +30,7 @@
 #define NGX_HTTP_DAV_EXT_PROP_RESOURCETYPE        0x08
 #define NGX_HTTP_DAV_EXT_PROP_LOCKDISCOVERY       0x10
 #define NGX_HTTP_DAV_EXT_PROP_SUPPORTEDLOCK       0x20
+#define NGX_HTTP_DAV_EXT_PROP_GETETAG             0x40
 
 #define NGX_HTTP_DAV_EXT_PROP_ALL                 0x7f
 #define NGX_HTTP_DAV_EXT_PROP_NAMES               0x80
@@ -49,8 +53,14 @@ typedef struct {
 
 
 typedef struct {
+    ngx_http_dav_ext_xml_base_t  base;       /* must be first */
     ngx_uint_t                   nodes;
+    ngx_uint_t                   level;
     ngx_uint_t                   props;
+    ngx_uint_t                   requested;  /* properties asked for by name */
+    ngx_int_t                    error;
+    ngx_str_t                    missing;    /* unknown properties, as XML */
+    ngx_http_request_t          *request;
 } ngx_http_dav_ext_xml_ctx_t;
 
 
@@ -99,12 +109,14 @@ static void ngx_http_dav_ext_propfind_xml_start(void *data,
     int nb_defaulted, const xmlChar **attributes);
 static void ngx_http_dav_ext_propfind_xml_end(void *data,
     const xmlChar *localname, const xmlChar *prefix, const xmlChar *uri);
+static void ngx_http_dav_ext_propfind_add_missing(
+    ngx_http_dav_ext_xml_ctx_t *xctx, const xmlChar *name, const xmlChar *uri);
 static ngx_int_t ngx_http_dav_ext_propfind(ngx_http_request_t *r,
-    ngx_uint_t props);
+    ngx_http_dav_ext_xml_ctx_t *xctx);
 static ngx_int_t ngx_http_dav_ext_set_locks(ngx_http_request_t *r,
     ngx_http_dav_ext_entry_t *entry);
 static ngx_int_t ngx_http_dav_ext_propfind_response(ngx_http_request_t *r,
-    ngx_array_t *entries, ngx_uint_t props);
+    ngx_array_t *entries, ngx_http_dav_ext_xml_ctx_t *xctx);
 static ngx_int_t ngx_http_dav_ext_lock_handler(ngx_http_request_t *r);
 static ngx_int_t ngx_http_dav_ext_lock_response(ngx_http_request_t *r,
     ngx_uint_t status, time_t timeout, ngx_uint_t depth, uint32_t token);
@@ -115,7 +127,8 @@ static ngx_int_t ngx_http_dav_ext_depth(ngx_http_request_t *r,
 static uint32_t ngx_http_dav_ext_lock_token(ngx_http_request_t *r);
 static uint32_t ngx_http_dav_ext_if(ngx_http_request_t *r, ngx_str_t *uri);
 static uintptr_t ngx_http_dav_ext_format_propfind(ngx_http_request_t *r,
-    u_char *dst, ngx_http_dav_ext_entry_t *entry, ngx_uint_t props);
+    u_char *dst, ngx_http_dav_ext_entry_t *entry,
+    ngx_http_dav_ext_xml_ctx_t *xctx);
 static uintptr_t ngx_http_dav_ext_format_lockdiscovery(ngx_http_request_t *r,
     u_char *dst, ngx_http_dav_ext_entry_t *entry);
 static uintptr_t ngx_http_dav_ext_format_token(u_char *dst, uint32_t token,
@@ -668,9 +681,12 @@ ngx_http_dav_ext_propfind_handler(ngx_http_request_t *r)
                    "http dav_ext propfind handler");
 
     ngx_memzero(&xctx, sizeof(ngx_http_dav_ext_xml_ctx_t));
+    xctx.request = r;
+
     ngx_memzero(&sax, sizeof(xmlSAXHandler));
 
     sax.initialized = XML_SAX2_MAGIC;
+    sax.internalSubset = ngx_http_dav_ext_xml_doctype;
     sax.startElementNs = ngx_http_dav_ext_propfind_xml_start;
     sax.endElementNs = ngx_http_dav_ext_propfind_xml_end;
 
@@ -681,6 +697,15 @@ ngx_http_dav_ext_propfind_handler(ngx_http_request_t *r)
         ngx_http_finalize_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
         return;
     }
+
+    xctx.base.pctx = pctx;
+
+    /*
+     * Without this libxml2 reports "&" in namespace names as "&#38;".
+     * Clients cannot define entities, as DOCTYPE is rejected.
+     */
+
+    xmlCtxtUseOptions(pctx, XML_PARSE_NOENT|XML_PARSE_NONET);
 
     len = 0;
 
@@ -716,6 +741,11 @@ ngx_http_dav_ext_propfind_handler(ngx_http_request_t *r)
 
     xmlFreeParserCtxt(pctx);
 
+    if (xctx.error) {
+        ngx_http_finalize_request(r, xctx.error);
+        return;
+    }
+
     if (len == 0) {
 
         /*
@@ -726,7 +756,23 @@ ngx_http_dav_ext_propfind_handler(ngx_http_request_t *r)
         xctx.props = NGX_HTTP_DAV_EXT_PROP_ALL;
     }
 
-    ngx_http_finalize_request(r, ngx_http_dav_ext_propfind(r, xctx.props));
+    ngx_http_finalize_request(r, ngx_http_dav_ext_propfind(r, &xctx));
+}
+
+
+/*
+ * WebDAV requests have no use for a DTD.  Rejecting it rules out entity
+ * definitions, for which libxml2 would also allocate a document that
+ * xmlFreeParserCtxt() does not free.
+ */
+
+void
+ngx_http_dav_ext_xml_doctype(void *data, const xmlChar *name,
+    const xmlChar *external_id, const xmlChar *system_id)
+{
+    ngx_http_dav_ext_xml_base_t *base = data;
+
+    xmlStopParser(base->pctx);
 }
 
 
@@ -738,21 +784,74 @@ ngx_http_dav_ext_propfind_xml_start(void *data, const xmlChar *localname,
 {
     ngx_http_dav_ext_xml_ctx_t *xctx = data;
 
-    if (ngx_strcmp(localname, "propfind") == 0) {
-        xctx->nodes ^= NGX_HTTP_DAV_EXT_NODE_PROPFIND;
+    ngx_uint_t  i;
+
+    static struct {
+        char        *name;
+        ngx_uint_t   prop;
+    } known[] = {
+        { "displayname",      NGX_HTTP_DAV_EXT_PROP_DISPLAYNAME },
+        { "getcontentlength", NGX_HTTP_DAV_EXT_PROP_GETCONTENTLENGTH },
+        { "getlastmodified",  NGX_HTTP_DAV_EXT_PROP_GETLASTMODIFIED },
+        { "getetag",          NGX_HTTP_DAV_EXT_PROP_GETETAG },
+        { "resourcetype",     NGX_HTTP_DAV_EXT_PROP_RESOURCETYPE },
+        { "lockdiscovery",    NGX_HTTP_DAV_EXT_PROP_LOCKDISCOVERY },
+        { "supportedlock",    NGX_HTTP_DAV_EXT_PROP_SUPPORTEDLOCK },
+        { NULL, 0 }
+    };
+
+    switch (++xctx->level) {
+
+    case 1:
+        if (ngx_strcmp(localname, "propfind") == 0) {
+            xctx->nodes |= NGX_HTTP_DAV_EXT_NODE_PROPFIND;
+        }
+
+        return;
+
+    case 2:
+        if (!(xctx->nodes & NGX_HTTP_DAV_EXT_NODE_PROPFIND)) {
+            return;
+        }
+
+        if (ngx_strcmp(localname, "prop") == 0
+            || ngx_strcmp(localname, "include") == 0)
+        {
+            xctx->nodes |= NGX_HTTP_DAV_EXT_NODE_PROP;
+
+        } else if (ngx_strcmp(localname, "propname") == 0) {
+            xctx->props |= NGX_HTTP_DAV_EXT_PROP_NAMES;
+
+        } else if (ngx_strcmp(localname, "allprop") == 0) {
+            xctx->props |= NGX_HTTP_DAV_EXT_PROP_ALL;
+        }
+
+        return;
+
+    case 3:
+        if (!(xctx->nodes & NGX_HTTP_DAV_EXT_NODE_PROP)) {
+            return;
+        }
+
+        break;
+
+    default:
+        return;
     }
 
-    if (ngx_strcmp(localname, "prop") == 0) {
-        xctx->nodes ^= NGX_HTTP_DAV_EXT_NODE_PROP;
+    /* a property name */
+
+    if (uri && ngx_strcmp(uri, "DAV:") == 0) {
+        for (i = 0; known[i].name; i++) {
+            if (ngx_strcmp(localname, known[i].name) == 0) {
+                xctx->props |= known[i].prop;
+                xctx->requested |= known[i].prop;
+                return;
+            }
+        }
     }
 
-    if (ngx_strcmp(localname, "propname") == 0) {
-        xctx->nodes ^= NGX_HTTP_DAV_EXT_NODE_PROPNAME;
-    }
-
-    if (ngx_strcmp(localname, "allprop") == 0) {
-        xctx->nodes ^= NGX_HTTP_DAV_EXT_NODE_ALLPROP;
-    }
+    ngx_http_dav_ext_propfind_add_missing(xctx, localname, uri);
 }
 
 
@@ -762,50 +861,63 @@ ngx_http_dav_ext_propfind_xml_end(void *data, const xmlChar *localname,
 {
     ngx_http_dav_ext_xml_ctx_t *xctx = data;
 
-    if (xctx->nodes & NGX_HTTP_DAV_EXT_NODE_PROPFIND) {
+    if (xctx->level-- == 2) {
+        xctx->nodes &= ~NGX_HTTP_DAV_EXT_NODE_PROP;
+    }
+}
 
-        if (xctx->nodes & NGX_HTTP_DAV_EXT_NODE_PROP) {
-            if (ngx_strcmp(localname, "displayname") == 0) {
-                xctx->props |= NGX_HTTP_DAV_EXT_PROP_DISPLAYNAME;
-            }
 
-            if (ngx_strcmp(localname, "getcontentlength") == 0) {
-                xctx->props |= NGX_HTTP_DAV_EXT_PROP_GETCONTENTLENGTH;
-            }
+static void
+ngx_http_dav_ext_propfind_add_missing(ngx_http_dav_ext_xml_ctx_t *xctx,
+    const xmlChar *name, const xmlChar *uri)
+{
+    size_t   len, name_len, ns_len;
+    u_char  *p, *ns;
 
-            if (ngx_strcmp(localname, "getlastmodified") == 0) {
-                xctx->props |= NGX_HTTP_DAV_EXT_PROP_GETLASTMODIFIED;
-            }
+    if (xctx->error) {
+        return;
+    }
 
-            if (ngx_strcmp(localname, "resourcetype") == 0) {
-                xctx->props |= NGX_HTTP_DAV_EXT_PROP_RESOURCETYPE;
-            }
+    /* the strings belong to the XML parser and must be copied */
 
-            if (ngx_strcmp(localname, "lockdiscovery") == 0) {
-                xctx->props |= NGX_HTTP_DAV_EXT_PROP_LOCKDISCOVERY;
-            }
-
-            if (ngx_strcmp(localname, "supportedlock") == 0) {
-                xctx->props |= NGX_HTTP_DAV_EXT_PROP_SUPPORTEDLOCK;
-            }
-        }
-
-        if (xctx->nodes & NGX_HTTP_DAV_EXT_NODE_PROPNAME) {
-            xctx->props |= NGX_HTTP_DAV_EXT_PROP_NAMES;
-        }
-
-        if (xctx->nodes & NGX_HTTP_DAV_EXT_NODE_ALLPROP) {
-            xctx->props = NGX_HTTP_DAV_EXT_PROP_ALL;
+    if (xctx->missing.data == NULL) {
+        xctx->missing.data = ngx_pnalloc(xctx->request->pool,
+                                         NGX_HTTP_DAV_EXT_MAX_MISSING);
+        if (xctx->missing.data == NULL) {
+            xctx->error = NGX_HTTP_INTERNAL_SERVER_ERROR;
+            return;
         }
     }
 
-    ngx_http_dav_ext_propfind_xml_start(data, localname, prefix, uri,
-                                        0, NULL, 0, 0, NULL);
+    ns = (u_char *) (uri ? uri : (const xmlChar *) "");
+    ns_len = ngx_strlen(ns);
+    name_len = ngx_strlen(name);
+
+    len = sizeof("< xmlns=\"\"/>\n") - 1
+          + name_len + ns_len + ngx_escape_html(NULL, ns, ns_len);
+
+    if (len > NGX_HTTP_DAV_EXT_MAX_MISSING - xctx->missing.len) {
+        ngx_log_error(NGX_LOG_ERR, xctx->request->connection->log, 0,
+                      "too many unknown properties in PROPFIND request");
+        xctx->error = NGX_HTTP_REQUEST_ENTITY_TOO_LARGE;
+        return;
+    }
+
+    p = xctx->missing.data + xctx->missing.len;
+
+    *p++ = '<';
+    p = ngx_cpymem(p, name, name_len);
+    p = ngx_cpymem(p, " xmlns=\"", sizeof(" xmlns=\"") - 1);
+    p = (u_char *) ngx_escape_html(p, ns, ns_len);
+    p = ngx_cpymem(p, "\"/>\n", sizeof("\"/>\n") - 1);
+
+    xctx->missing.len = p - xctx->missing.data;
 }
 
 
 static ngx_int_t
-ngx_http_dav_ext_propfind(ngx_http_request_t *r, ngx_uint_t props)
+ngx_http_dav_ext_propfind(ngx_http_request_t *r,
+    ngx_http_dav_ext_xml_ctx_t *xctx)
 {
     size_t                     root, allocated;
     u_char                    *p, *last, *filename;
@@ -910,7 +1022,7 @@ ngx_http_dav_ext_propfind(ngx_http_request_t *r, ngx_uint_t props)
                    &entry->name, &entry->uri);
 
     if (depth == 0 || !entry->dir) {
-        return ngx_http_dav_ext_propfind_response(r, &entries, props);
+        return ngx_http_dav_ext_propfind_response(r, &entries, xctx);
     }
 
     if (ngx_open_dir(&path, &dir) == NGX_ERROR) {
@@ -1035,7 +1147,7 @@ ngx_http_dav_ext_propfind(ngx_http_request_t *r, ngx_uint_t props)
         return rc;
     }
 
-    return ngx_http_dav_ext_propfind_response(r, &entries, props);
+    return ngx_http_dav_ext_propfind_response(r, &entries, xctx);
 }
 
 
@@ -1087,7 +1199,7 @@ ngx_http_dav_ext_set_locks(ngx_http_request_t *r,
 
 static ngx_int_t
 ngx_http_dav_ext_propfind_response(ngx_http_request_t *r, ngx_array_t *entries,
-    ngx_uint_t props)
+    ngx_http_dav_ext_xml_ctx_t *xctx)
 {
     size_t                     len;
     u_char                    *p;
@@ -1129,7 +1241,7 @@ ngx_http_dav_ext_propfind_response(ngx_http_request_t *r, ngx_array_t *entries,
     len = sizeof(head) - 1 + sizeof(tail) - 1;
 
     for (n = 0; n < entries->nelts; n++) {
-        len += ngx_http_dav_ext_format_propfind(r, NULL, &entry[n], props);
+        len += ngx_http_dav_ext_format_propfind(r, NULL, &entry[n], xctx);
     }
 
     b = ngx_create_temp_buf(r->pool, len);
@@ -1141,7 +1253,7 @@ ngx_http_dav_ext_propfind_response(ngx_http_request_t *r, ngx_array_t *entries,
 
     for (n = 0; n < entries->nelts; n++) {
         b->last = (u_char *) ngx_http_dav_ext_format_propfind(r, b->last,
-                                                              &entry[n], props);
+                                                              &entry[n], xctx);
     }
 
     b->last = ngx_cpymem(b->last, tail, sizeof(tail) - 1);
@@ -1747,9 +1859,10 @@ ngx_http_dav_ext_if(ngx_http_request_t *r, ngx_str_t *uri)
 
 static uintptr_t
 ngx_http_dav_ext_format_propfind(ngx_http_request_t *r, u_char *dst,
-    ngx_http_dav_ext_entry_t *entry, ngx_uint_t props)
+    ngx_http_dav_ext_entry_t *entry, ngx_http_dav_ext_xml_ctx_t *xctx)
 {
-    size_t  len;
+    size_t      len;
+    ngx_uint_t  props, absent;
 
     static u_char head[] =
         "<D:response>\n"
@@ -1757,26 +1870,42 @@ ngx_http_dav_ext_format_propfind(ngx_http_request_t *r, u_char *dst,
 
     /* uri */
 
+    static u_char head_end[] =
+        "</D:href>\n";
+
     static u_char prop[] =
-        "</D:href>\n"
         "<D:propstat>\n"
         "<D:prop>\n";
 
     /* properties */
 
-    static u_char tail[] =
+    static u_char found[] =
         "</D:prop>\n"
         "<D:status>HTTP/1.1 200 OK</D:status>\n"
-        "</D:propstat>\n"
+        "</D:propstat>\n";
+
+    static u_char not_found[] =
+        "</D:prop>\n"
+        "<D:status>HTTP/1.1 404 Not Found</D:status>\n"
+        "</D:propstat>\n";
+
+    static u_char tail[] =
         "</D:response>\n";
 
     static u_char names[] =
         "<D:displayname/>\n"
-        "<D:getcontentlength/>\n"
         "<D:getlastmodified/>\n"
         "<D:resourcetype/>\n"
         "<D:lockdiscovery/>\n"
         "<D:supportedlock/>\n";
+
+    /* not defined on collections */
+
+    static u_char getcontentlength[] =
+        "<D:getcontentlength/>\n";
+
+    static u_char getetag[] =
+        "<D:getetag/>\n";
 
     static u_char supportedlock[] =
         "<D:lockentry>\n"
@@ -1784,16 +1913,36 @@ ngx_http_dav_ext_format_propfind(ngx_http_request_t *r, u_char *dst,
         "<D:locktype><D:write/></D:locktype>\n"
         "</D:lockentry>\n";
 
+    props = xctx->props;
+    absent = 0;
+
+    if (entry->dir) {
+        absent = NGX_HTTP_DAV_EXT_PROP_GETCONTENTLENGTH
+                 |NGX_HTTP_DAV_EXT_PROP_GETETAG;
+
+        props &= ~absent;
+        absent &= xctx->requested;
+    }
+
     if (dst == NULL) {
         len = sizeof(head) - 1
+              + sizeof(head_end) - 1
               + sizeof(prop) - 1
+              + sizeof(found) - 1
+              + sizeof(prop) - 1
+              + xctx->missing.len
+              + sizeof(getcontentlength) - 1
+              + sizeof(getetag) - 1
+              + sizeof(not_found) - 1
               + sizeof(tail) - 1;
 
         len += entry->uri.len + ngx_escape_html(NULL, entry->uri.data,
                                                 entry->uri.len);
 
         if (props & NGX_HTTP_DAV_EXT_PROP_NAMES) {
-            len += sizeof(names) - 1;
+            len += sizeof(names) - 1
+                   + sizeof(getcontentlength) - 1
+                   + sizeof(getetag) - 1;
 
         } else {
             len += sizeof("<D:displayname>"
@@ -1805,6 +1954,9 @@ ngx_http_dav_ext_format_propfind(ngx_http_request_t *r, u_char *dst,
                           "<D:getlastmodified>"
                           "Mon, 28 Sep 1970 06:00:00 GMT"
                           "</D:getlastmodified>\n"
+
+                          "<D:getetag>\"-\""
+                          "</D:getetag>\n"
 
                           "<D:resourcetype>"
                           "<D:collection/>"
@@ -1820,6 +1972,9 @@ ngx_http_dav_ext_format_propfind(ngx_http_request_t *r, u_char *dst,
             /* getcontentlength */
             len += NGX_OFF_T_LEN;
 
+            /* getetag */
+            len += NGX_TIME_T_LEN + NGX_OFF_T_LEN;
+
             /* lockdiscovery */
             len += ngx_http_dav_ext_format_lockdiscovery(r, NULL, entry);
 
@@ -1834,10 +1989,22 @@ ngx_http_dav_ext_format_propfind(ngx_http_request_t *r, u_char *dst,
 
     dst = ngx_cpymem(dst, head, sizeof(head) - 1);
     dst = (u_char *) ngx_escape_html(dst, entry->uri.data, entry->uri.len);
+    dst = ngx_cpymem(dst, head_end, sizeof(head_end) - 1);
+
+    if (props == 0 && (absent || xctx->missing.len)) {
+        goto missing;
+    }
+
     dst = ngx_cpymem(dst, prop, sizeof(prop) - 1);
 
     if (props & NGX_HTTP_DAV_EXT_PROP_NAMES) {
         dst = ngx_cpymem(dst, names, sizeof(names) - 1);
+
+        if (!entry->dir) {
+            dst = ngx_cpymem(dst, getcontentlength,
+                             sizeof(getcontentlength) - 1);
+            dst = ngx_cpymem(dst, getetag, sizeof(getetag) - 1);
+        }
 
     } else {
         if (props & NGX_HTTP_DAV_EXT_PROP_DISPLAYNAME) {
@@ -1850,10 +2017,8 @@ ngx_http_dav_ext_format_propfind(ngx_http_request_t *r, u_char *dst,
         }
 
         if (props & NGX_HTTP_DAV_EXT_PROP_GETCONTENTLENGTH) {
-            if (!entry->dir) {
-                dst = ngx_sprintf(dst, "<D:getcontentlength>%O"
-                                       "</D:getcontentlength>\n", entry->size);
-            }
+            dst = ngx_sprintf(dst, "<D:getcontentlength>%O"
+                                   "</D:getcontentlength>\n", entry->size);
         }
 
         if (props & NGX_HTTP_DAV_EXT_PROP_GETLASTMODIFIED) {
@@ -1862,6 +2027,14 @@ ngx_http_dav_ext_format_propfind(ngx_http_request_t *r, u_char *dst,
             dst = ngx_http_time(dst, entry->mtime);
             dst = ngx_cpymem(dst, "</D:getlastmodified>\n",
                              sizeof("</D:getlastmodified>\n") - 1);
+        }
+
+        if (props & NGX_HTTP_DAV_EXT_PROP_GETETAG) {
+
+            /* same format as ngx_http_set_etag(), so it matches GET */
+
+            dst = ngx_sprintf(dst, "<D:getetag>\"%xT-%xO\"</D:getetag>\n",
+                              entry->mtime, entry->size);
         }
 
         if (props & NGX_HTTP_DAV_EXT_PROP_RESOURCETYPE) {
@@ -1893,6 +2066,32 @@ ngx_http_dav_ext_format_propfind(ngx_http_request_t *r, u_char *dst,
             dst = ngx_cpymem(dst, "</D:supportedlock>\n",
                              sizeof("</D:supportedlock>\n") - 1);
         }
+    }
+
+    dst = ngx_cpymem(dst, found, sizeof(found) - 1);
+
+missing:
+
+    /*
+     * RFC4918, 9.1:
+     * A request to retrieve the value of a property that does not exist
+     * is an error and MUST be noted with a 404 (Not Found) status value.
+     */
+
+    if (absent || xctx->missing.len) {
+        dst = ngx_cpymem(dst, prop, sizeof(prop) - 1);
+
+        if (absent & NGX_HTTP_DAV_EXT_PROP_GETCONTENTLENGTH) {
+            dst = ngx_cpymem(dst, getcontentlength,
+                             sizeof(getcontentlength) - 1);
+        }
+
+        if (absent & NGX_HTTP_DAV_EXT_PROP_GETETAG) {
+            dst = ngx_cpymem(dst, getetag, sizeof(getetag) - 1);
+        }
+
+        dst = ngx_cpymem(dst, xctx->missing.data, xctx->missing.len);
+        dst = ngx_cpymem(dst, not_found, sizeof(not_found) - 1);
     }
 
     dst = ngx_cpymem(dst, tail, sizeof(tail) - 1);
