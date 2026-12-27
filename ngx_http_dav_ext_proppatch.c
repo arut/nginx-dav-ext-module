@@ -40,13 +40,12 @@ static char *ngx_http_dav_ext_proppatch_create_propstats(ngx_http_request_t *r,
 void ngx_http_dav_ext_proppatch_handler(ngx_http_request_t *r)
 {
     size_t                                root;
-    ngx_buf_t                            *b;
+    off_t                                 len;
     ngx_err_t                             err;
+    ngx_int_t                             rc;
     ngx_str_t                             path;
-    ngx_chain_t                          *cl;
     ngx_file_info_t                       fi;
     xmlSAXHandler                         sax;
-    xmlParserCtxtPtr                      pctx;
     ngx_http_dav_ext_propatch_xml_ctx_t   xctx;
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
@@ -84,66 +83,23 @@ void ngx_http_dav_ext_proppatch_handler(ngx_http_request_t *r)
     }
 
     ngx_memzero(&sax, sizeof(xmlSAXHandler));
-    sax.initialized = XML_SAX2_MAGIC;
-    sax.internalSubset = ngx_http_dav_ext_xml_doctype;
     sax.startElementNs = ngx_http_dav_ext_proppatch_xml_start;
     sax.endElementNs = ngx_http_dav_ext_proppatch_xml_end;
 
-    pctx = xmlCreatePushParserCtxt(&sax, &xctx, NULL, 0, NULL);
-    if (pctx == NULL) {
-        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                      "xmlCreatePushParserCtxt() failed");
-        ngx_http_finalize_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
+    rc = ngx_http_dav_ext_xml_parse(r, &sax, &xctx.base, &len);
+    if (rc != NGX_OK) {
+        ngx_http_finalize_request(r, rc);
         return;
     }
 
-    xctx.base.pctx = pctx;
-
-    /*
-     * Without this libxml2 reports "&" in namespace names as "&#38;".
-     * Clients cannot define entities, as DOCTYPE is rejected.
-     */
-
-    xmlCtxtUseOptions(pctx, XML_PARSE_NOENT|XML_PARSE_NONET);
-
-    for (cl = r->request_body->bufs; cl; cl = cl->next) {
-        b = cl->buf;
-
-        if (b->in_file) {
-            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                          "PROPPATCH client body is in file, "
-                          "you may want to increase client_body_buffer_size");
-            xmlFreeParserCtxt(pctx);
-            ngx_http_finalize_request(r,
-                                      NGX_HTTP_REQUEST_ENTITY_TOO_LARGE);
-            return;
-        }
-
-        if (ngx_buf_special(b)) {
-            continue;
-        }
-
-        if (xmlParseChunk(pctx, (const char *) b->pos, b->last - b->pos, 0)) {
-            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                          "xmlParseChunk() failed");
-            xmlFreeParserCtxt(pctx);
-            ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
-            return;
-        }
-    }
-
-    /* also detects empty and truncated bodies */
-
-    if (xmlParseChunk(pctx, NULL, 0, 1)) {
+    if (len == 0) {
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                      "PROPPATCH client body is not well-formed XML");
-        xmlFreeParserCtxt(pctx);
-        ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
-        return;
+                      "client sent PROPPATCH without body");
+        xctx.error = NGX_HTTP_BAD_REQUEST;
     }
 
     if (xctx.error) {
-        xmlFreeParserCtxt(pctx);
+        xmlFreeParserCtxt(xctx.base.pctx);
         ngx_http_finalize_request(r, xctx.error);
         return;
     }
@@ -154,13 +110,13 @@ void ngx_http_dav_ext_proppatch_handler(ngx_http_request_t *r)
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                       "ngx_http_dav_ext_proppatch_create_propstats() failed");
         ngx_array_destroy(xctx.properties);
-        xmlFreeParserCtxt(pctx);
+        xmlFreeParserCtxt(xctx.base.pctx);
         ngx_http_finalize_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
         return;
     }
 
     ngx_array_destroy(xctx.properties);
-    xmlFreeParserCtxt(pctx);
+    xmlFreeParserCtxt(xctx.base.pctx);
 
     ngx_http_finalize_request(r, ngx_http_dav_ext_proppatch(r, propstats));
 }

@@ -21,6 +21,17 @@
  */
 #define NGX_HTTP_DAV_EXT_MAX_MISSING              16384
 
+/* a lock owner is kept in shared memory */
+#define NGX_HTTP_DAV_EXT_MAX_OWNER                4096
+
+#define NGX_HTTP_DAV_EXT_LOCK_LOCKINFO            0x01
+#define NGX_HTTP_DAV_EXT_LOCK_SCOPE               0x02
+#define NGX_HTTP_DAV_EXT_LOCK_TYPE                0x04
+#define NGX_HTTP_DAV_EXT_LOCK_OWNER               0x08
+#define NGX_HTTP_DAV_EXT_LOCK_EXCLUSIVE           0x10
+#define NGX_HTTP_DAV_EXT_LOCK_SHARED              0x20
+#define NGX_HTTP_DAV_EXT_LOCK_WRITE               0x40
+
 #define NGX_HTTP_DAV_EXT_NODE_PROPFIND            0x01
 #define NGX_HTTP_DAV_EXT_NODE_PROP                0x02
 
@@ -37,18 +48,26 @@
 
 
 typedef struct {
+    time_t                       expire;
+    ngx_str_t                    root;
+    ngx_str_t                    owner;      /* XML, may be empty */
+    uint32_t                     token;
+
+    unsigned                     infinite:1;
+    unsigned                     shared:1;
+} ngx_http_dav_ext_lock_info_t;
+
+
+typedef struct {
     ngx_str_t                    uri;
     ngx_str_t                    name;
     time_t                       mtime;
     off_t                        size;
 
-    time_t                       lock_expire;
-    ngx_str_t                    lock_root;
-    uint32_t                     lock_token;
+    ngx_array_t                 *locks;  /* ngx_http_dav_ext_lock_info_t */
 
     unsigned                     dir:1;
     unsigned                     lock_supported:1;
-    unsigned                     lock_infinite:1;
 } ngx_http_dav_ext_entry_t;
 
 
@@ -65,6 +84,16 @@ typedef struct {
 
 
 typedef struct {
+    ngx_http_dav_ext_xml_base_t  base;       /* must be first */
+    ngx_uint_t                   nodes;
+    ngx_uint_t                   level;
+    ngx_int_t                    error;
+    ngx_str_t                    owner;
+    ngx_http_request_t          *request;
+} ngx_http_dav_ext_lock_ctx_t;
+
+
+typedef struct {
     ngx_uint_t                   methods;
     ngx_shm_zone_t              *shm_zone;
 } ngx_http_dav_ext_loc_conf_t;
@@ -74,9 +103,11 @@ typedef struct {
     ngx_queue_t                  queue;
     uint32_t                     token;
     time_t                       expire;
-    ngx_uint_t                   infinite; /* unsigned  infinite:1; */
+    unsigned                     infinite:1;
+    unsigned                     shared:1;
     size_t                       len;
-    u_char                       data[1];
+    size_t                       owner_len;
+    u_char                       data[1];  /* uri, owner */
 } ngx_http_dav_ext_node_t;
 
 
@@ -95,11 +126,20 @@ typedef struct {
 static ngx_int_t ngx_http_dav_ext_precontent_handler(ngx_http_request_t *r);
 static ngx_int_t ngx_http_dav_ext_strip_uri(ngx_http_request_t *r,
     ngx_str_t *uri);
+static ngx_int_t ngx_http_dav_ext_local_uri(ngx_http_request_t *r,
+    ngx_str_t *uri);
 static ngx_int_t ngx_http_dav_ext_verify_lock(ngx_http_request_t *r,
-    ngx_str_t *uri, ngx_uint_t delete_lock);
-static ngx_http_dav_ext_node_t *ngx_http_dav_ext_lock_lookup(
-    ngx_http_request_t *r, ngx_http_dav_ext_lock_t *lock, ngx_str_t *uri,
-    ngx_int_t depth);
+    ngx_str_t *uri, ngx_array_t *tokens, ngx_uint_t tree,
+    ngx_uint_t delete_lock);
+static void ngx_http_dav_ext_lock_expire(ngx_http_dav_ext_lock_t *lock);
+static ngx_uint_t ngx_http_dav_ext_lock_covers(ngx_http_dav_ext_node_t *node,
+    ngx_str_t *uri);
+static ngx_uint_t ngx_http_dav_ext_lock_below(ngx_http_dav_ext_node_t *node,
+    ngx_str_t *uri, ngx_uint_t infinite);
+static ngx_http_dav_ext_node_t *ngx_http_dav_ext_lock_find(
+    ngx_http_dav_ext_lock_t *lock, uint32_t token, ngx_str_t *uri);
+static ngx_uint_t ngx_http_dav_ext_submitted(ngx_array_t *tokens,
+    uint32_t token);
 
 static ngx_int_t ngx_http_dav_ext_content_handler(ngx_http_request_t *r);
 static void ngx_http_dav_ext_propfind_handler(ngx_http_request_t *r);
@@ -117,15 +157,44 @@ static ngx_int_t ngx_http_dav_ext_set_locks(ngx_http_request_t *r,
     ngx_http_dav_ext_entry_t *entry);
 static ngx_int_t ngx_http_dav_ext_propfind_response(ngx_http_request_t *r,
     ngx_array_t *entries, ngx_http_dav_ext_xml_ctx_t *xctx);
-static ngx_int_t ngx_http_dav_ext_lock_handler(ngx_http_request_t *r);
+static ngx_int_t ngx_http_dav_ext_copy_lock(ngx_http_request_t *r,
+    ngx_http_dav_ext_node_t *node, ngx_http_dav_ext_lock_info_t *info);
+static void ngx_http_dav_ext_lock_body_handler(ngx_http_request_t *r);
+static void ngx_http_dav_ext_lock_xml_start(void *data,
+    const xmlChar *localname, const xmlChar *prefix, const xmlChar *uri,
+    int nb_namespaces, const xmlChar **namespaces, int nb_attributes,
+    int nb_defaulted, const xmlChar **attributes);
+static void ngx_http_dav_ext_lock_xml_end(void *data,
+    const xmlChar *localname, const xmlChar *prefix, const xmlChar *uri);
+static void ngx_http_dav_ext_lock_xml_text(void *data, const xmlChar *text,
+    int len);
+static void ngx_http_dav_ext_owner_add(ngx_http_dav_ext_lock_ctx_t *lctx,
+    const u_char *data, size_t len, ngx_uint_t escape);
+static ngx_int_t ngx_http_dav_ext_lock_create(ngx_http_request_t *r,
+    ngx_http_dav_ext_lock_ctx_t *lctx);
+static ngx_int_t ngx_http_dav_ext_lock_refresh(ngx_http_request_t *r);
 static ngx_int_t ngx_http_dav_ext_lock_response(ngx_http_request_t *r,
-    ngx_uint_t status, time_t timeout, ngx_uint_t depth, uint32_t token);
+    ngx_uint_t status, ngx_http_dav_ext_lock_info_t *info,
+    ngx_uint_t refresh);
 static ngx_int_t ngx_http_dav_ext_unlock_handler(ngx_http_request_t *r);
 
 static ngx_int_t ngx_http_dav_ext_depth(ngx_http_request_t *r,
     ngx_int_t default_depth);
+static ngx_table_elt_t *ngx_http_dav_ext_find_header(ngx_http_request_t *r,
+    char *name);
+static uint32_t ngx_http_dav_ext_parse_token(u_char *p, size_t len);
 static uint32_t ngx_http_dav_ext_lock_token(ngx_http_request_t *r);
-static uint32_t ngx_http_dav_ext_if(ngx_http_request_t *r, ngx_str_t *uri);
+static ngx_int_t ngx_http_dav_ext_if(ngx_http_request_t *r,
+    ngx_array_t *tokens, ngx_uint_t evaluate);
+static ngx_uint_t ngx_http_dav_ext_if_token(ngx_http_request_t *r,
+    ngx_str_t *uri, uint32_t token);
+static ngx_uint_t ngx_http_dav_ext_if_etag(ngx_http_request_t *r,
+    ngx_str_t *uri, u_char *data, size_t len);
+static ngx_int_t ngx_http_dav_ext_preconditions(ngx_http_request_t *r);
+static ngx_uint_t ngx_http_dav_ext_etag_list(ngx_table_elt_t *header,
+    ngx_str_t *etag, ngx_uint_t weak);
+static ngx_int_t ngx_http_dav_ext_get_etag(ngx_http_request_t *r,
+    ngx_str_t *uri, ngx_str_t *etag);
 static uintptr_t ngx_http_dav_ext_format_propfind(ngx_http_request_t *r,
     u_char *dst, ngx_http_dav_ext_entry_t *entry,
     ngx_http_dav_ext_xml_ctx_t *xctx);
@@ -220,25 +289,51 @@ ngx_http_dav_ext_precontent_handler(ngx_http_request_t *r)
 {
     ngx_str_t                     uri;
     ngx_int_t                     rc;
-    ngx_uint_t                    delete_lock;
+    ngx_uint_t                    remove;
+    ngx_array_t                   tokens;
     ngx_table_elt_t              *dest;
     ngx_http_dav_ext_loc_conf_t  *dlcf;
 
-    dlcf = ngx_http_get_module_loc_conf(r, ngx_http_dav_ext_module);
-
-    if (dlcf->shm_zone == NULL) {
+    if (!(r->method & (NGX_HTTP_PUT|NGX_HTTP_DELETE|NGX_HTTP_MKCOL
+                       |NGX_HTTP_COPY|NGX_HTTP_MOVE|NGX_HTTP_PROPPATCH
+                       |NGX_HTTP_LOCK)))
+    {
         return NGX_DECLINED;
     }
 
-    if (r->method & (NGX_HTTP_PUT|NGX_HTTP_DELETE|NGX_HTTP_MKCOL|NGX_HTTP_MOVE
-                     |NGX_HTTP_PROPPATCH))
-    {
-        delete_lock = (r->method & (NGX_HTTP_DELETE|NGX_HTTP_MOVE)) ? 1 : 0;
+    dlcf = ngx_http_get_module_loc_conf(r, ngx_http_dav_ext_module);
 
-        rc = ngx_http_dav_ext_verify_lock(r, &r->uri, delete_lock);
-        if (rc != NGX_OK) {
-            return rc;
-        }
+    if (dlcf->shm_zone == NULL
+        && !(dlcf->methods & (NGX_HTTP_PROPFIND|NGX_HTTP_PROPPATCH
+                              |NGX_HTTP_OPTIONS|NGX_HTTP_LOCK
+                              |NGX_HTTP_UNLOCK)))
+    {
+        return NGX_DECLINED;
+    }
+
+    if (r->content_handler) {
+
+        /* e.g. proxy_pass: the resources are not local files */
+
+        return NGX_DECLINED;
+    }
+
+    if (ngx_array_init(&tokens, r->pool, 4, sizeof(uint32_t)) != NGX_OK) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    rc = ngx_http_dav_ext_preconditions(r);
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
+    rc = ngx_http_dav_ext_if(r, &tokens, 1);
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
+    if (dlcf->shm_zone == NULL) {
+        return NGX_DECLINED;
     }
 
     if (r->method & (NGX_HTTP_MOVE|NGX_HTTP_COPY)) {
@@ -247,10 +342,9 @@ ngx_http_dav_ext_precontent_handler(ngx_http_request_t *r)
             return NGX_DECLINED;
         }
 
-        uri.data = dest->value.data;
-        uri.len = dest->value.len;
+        uri = dest->value;
 
-        if (ngx_http_dav_ext_strip_uri(r, &uri) != NGX_OK) {
+        if (ngx_http_dav_ext_local_uri(r, &uri) != NGX_OK) {
 
             /*
              * Reject rather than skip: declining here would bypass the
@@ -263,7 +357,20 @@ ngx_http_dav_ext_precontent_handler(ngx_http_request_t *r)
             return NGX_HTTP_BAD_REQUEST;
         }
 
-        rc = ngx_http_dav_ext_verify_lock(r, &uri, 0);
+        /* an existing destination is replaced with everything below it */
+
+        rc = ngx_http_dav_ext_verify_lock(r, &uri, &tokens, 1, 0);
+        if (rc != NGX_OK) {
+            return rc;
+        }
+    }
+
+    if (r->method & (NGX_HTTP_PUT|NGX_HTTP_DELETE|NGX_HTTP_MKCOL|NGX_HTTP_MOVE
+                     |NGX_HTTP_PROPPATCH))
+    {
+        remove = (r->method & (NGX_HTTP_DELETE|NGX_HTTP_MOVE)) ? 1 : 0;
+
+        rc = ngx_http_dav_ext_verify_lock(r, &r->uri, &tokens, remove, remove);
         if (rc != NGX_OK) {
             return rc;
         }
@@ -375,39 +482,135 @@ failed:
 }
 
 
+/*
+ * Converts a "Destination" value or an "If" resource tag to the form
+ * of r->uri, which is what locks are stored with.
+ */
+
+static ngx_int_t
+ngx_http_dav_ext_local_uri(ngx_http_request_t *r, ngx_str_t *uri)
+{
+    u_char                    *p, *src, *dst, *last;
+    ngx_str_t                  args;
+    ngx_uint_t                 flags;
+    ngx_http_core_srv_conf_t  *cscf;
+
+    if (ngx_http_dav_ext_strip_uri(r, uri) != NGX_OK) {
+        return NGX_DECLINED;
+    }
+
+    flags = NGX_HTTP_LOG_UNSAFE;
+    ngx_str_null(&args);
+
+    if (ngx_http_parse_unsafe_uri(r, uri, &args, &flags) != NGX_OK) {
+        return NGX_DECLINED;
+    }
+
+    p = ngx_pnalloc(r->pool, uri->len);
+    if (p == NULL) {
+        return NGX_ERROR;
+    }
+
+    cscf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
+
+    src = uri->data;
+    last = src + uri->len;
+    dst = p;
+
+    while (src < last) {
+
+        if (dst != p && dst[-1] == '/') {
+
+            if (*src == '/' && cscf->merge_slashes) {
+                src++;
+                continue;
+            }
+
+            if (*src == '.' && (src + 1 == last || src[1] == '/')) {
+                src += (src + 1 == last) ? 1 : 2;
+                continue;
+            }
+        }
+
+        *dst++ = *src++;
+    }
+
+    uri->data = p;
+    uri->len = dst - p;
+
+    return NGX_OK;
+}
+
+
+/*
+ * Checks that the client has submitted a token for every lock that protects
+ * the uri and, if "tree" is set, everything below it.  For shared locks the
+ * token of any of them is enough.
+ */
+
 static ngx_int_t
 ngx_http_dav_ext_verify_lock(ngx_http_request_t *r, ngx_str_t *uri,
-    ngx_uint_t delete_lock)
+    ngx_array_t *tokens, ngx_uint_t tree, ngx_uint_t delete_lock)
 {
-    uint32_t                      token;
-    ngx_http_dav_ext_node_t      *node;
+    ngx_str_t                     res;
+    ngx_queue_t                  *q, *p, *next;
+    ngx_http_dav_ext_node_t      *node, *other;
     ngx_http_dav_ext_lock_t      *lock;
     ngx_http_dav_ext_loc_conf_t  *dlcf;
 
     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "http dav_ext verify lock \"%V\"", uri);
 
-    token = ngx_http_dav_ext_if(r, uri);
-
     dlcf = ngx_http_get_module_loc_conf(r, ngx_http_dav_ext_module);
     lock = dlcf->shm_zone->data;
 
     ngx_shmtx_lock(&lock->shpool->mutex);
 
-    node = ngx_http_dav_ext_lock_lookup(r, lock, uri, -1);
-    if (node == NULL) {
-        ngx_shmtx_unlock(&lock->shpool->mutex);
-        return NGX_OK;
-    }
+    ngx_http_dav_ext_lock_expire(lock);
 
-    if (token == 0) {
+    for (q = ngx_queue_head(&lock->sh->queue);
+         q != ngx_queue_sentinel(&lock->sh->queue);
+         q = ngx_queue_next(q))
+    {
+        node = (ngx_http_dav_ext_node_t *) q;
+
+        if (ngx_http_dav_ext_lock_covers(node, uri)) {
+            res = *uri;
+
+        } else if (tree && ngx_http_dav_ext_lock_below(node, uri, 1)) {
+            res.data = node->data;
+            res.len = node->len;
+
+        } else {
+            continue;
+        }
+
+        if (ngx_http_dav_ext_submitted(tokens, node->token)) {
+            continue;
+        }
+
+        if (node->shared) {
+            for (p = ngx_queue_head(&lock->sh->queue);
+                 p != ngx_queue_sentinel(&lock->sh->queue);
+                 p = ngx_queue_next(p))
+            {
+                other = (ngx_http_dav_ext_node_t *) p;
+
+                if (ngx_http_dav_ext_submitted(tokens, other->token)
+                    && ngx_http_dav_ext_lock_covers(other, &res))
+                {
+                    break;
+                }
+            }
+
+            if (p != ngx_queue_sentinel(&lock->sh->queue)) {
+                continue;
+            }
+        }
+
         ngx_shmtx_unlock(&lock->shpool->mutex);
+
         return 423; /* Locked */
-    }
-
-    if (token != node->token) {
-        ngx_shmtx_unlock(&lock->shpool->mutex);
-        return NGX_HTTP_PRECONDITION_FAILED;
     }
 
     /*
@@ -416,9 +619,22 @@ ngx_http_dav_ext_verify_lock(ngx_http_request_t *r, ngx_str_t *uri,
      * unmapped URL, then the lock MUST also be deleted by that request.
      */
 
-    if (delete_lock && node->len == uri->len) {
-        ngx_queue_remove(&node->queue);
-        ngx_slab_free_locked(lock->shpool, node);
+    if (delete_lock) {
+        for (q = ngx_queue_head(&lock->sh->queue);
+             q != ngx_queue_sentinel(&lock->sh->queue);
+             q = next)
+        {
+            next = ngx_queue_next(q);
+            node = (ngx_http_dav_ext_node_t *) q;
+
+            if ((node->len == uri->len
+                 && ngx_memcmp(node->data, uri->data, uri->len) == 0)
+                || ngx_http_dav_ext_lock_below(node, uri, 1))
+            {
+                ngx_queue_remove(q);
+                ngx_slab_free_locked(lock->shpool, node);
+            }
+        }
     }
 
     ngx_shmtx_unlock(&lock->shpool->mutex);
@@ -427,20 +643,12 @@ ngx_http_dav_ext_verify_lock(ngx_http_request_t *r, ngx_str_t *uri,
 }
 
 
-static ngx_http_dav_ext_node_t *
-ngx_http_dav_ext_lock_lookup(ngx_http_request_t *r,
-    ngx_http_dav_ext_lock_t *lock, ngx_str_t *uri, ngx_int_t depth)
+static void
+ngx_http_dav_ext_lock_expire(ngx_http_dav_ext_lock_t *lock)
 {
     time_t                    now;
-    ngx_queue_t              *q;
+    ngx_queue_t              *q, *next;
     ngx_http_dav_ext_node_t  *node;
-
-    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                   "http dav_ext lock lookup \"%V\"", uri);
-
-    if (uri->len == 0) {
-        return NULL;
-    }
 
     now = ngx_time();
 
@@ -452,19 +660,80 @@ ngx_http_dav_ext_lock_lookup(ngx_http_request_t *r,
 
     for (q = ngx_queue_head(&lock->sh->queue);
          q != ngx_queue_sentinel(&lock->sh->queue);
-         /* void */)
+         q = next)
     {
-        ngx_queue_t  *next = ngx_queue_next(q);
-
+        next = ngx_queue_next(q);
         node = (ngx_http_dav_ext_node_t *) q;
 
         if (node->expire < now) {
             ngx_queue_remove(q);
             ngx_slab_free_locked(lock->shpool, node);
         }
-
-        q = next;
     }
+}
+
+
+/* the uri is the lock root or is protected by a lock on a parent */
+
+static ngx_uint_t
+ngx_http_dav_ext_lock_covers(ngx_http_dav_ext_node_t *node, ngx_str_t *uri)
+{
+    if (uri->len < node->len
+        || ngx_memcmp(uri->data, node->data, node->len) != 0)
+    {
+        return 0;
+    }
+
+    if (uri->len == node->len) {
+        return 1;
+    }
+
+    if (node->data[node->len - 1] != '/') {
+        return 0;
+    }
+
+    if (!node->infinite
+        && ngx_strlchr(uri->data + node->len, uri->data + uri->len - 1, '/'))
+    {
+        return 0;
+    }
+
+    return 1;
+}
+
+
+/* the lock root is below the uri */
+
+static ngx_uint_t
+ngx_http_dav_ext_lock_below(ngx_http_dav_ext_node_t *node, ngx_str_t *uri,
+    ngx_uint_t infinite)
+{
+    if (uri->len == 0
+        || uri->len >= node->len
+        || uri->data[uri->len - 1] != '/'
+        || ngx_memcmp(node->data, uri->data, uri->len) != 0)
+    {
+        return 0;
+    }
+
+    if (!infinite
+        && ngx_strlchr(node->data + uri->len, node->data + node->len - 1, '/'))
+    {
+        return 0;
+    }
+
+    return 1;
+}
+
+
+static ngx_http_dav_ext_node_t *
+ngx_http_dav_ext_lock_find(ngx_http_dav_ext_lock_t *lock, uint32_t token,
+    ngx_str_t *uri)
+{
+    ngx_queue_t              *q;
+    ngx_http_dav_ext_node_t  *node;
+
+    ngx_http_dav_ext_lock_expire(lock);
 
     for (q = ngx_queue_head(&lock->sh->queue);
          q != ngx_queue_sentinel(&lock->sh->queue);
@@ -472,61 +741,30 @@ ngx_http_dav_ext_lock_lookup(ngx_http_request_t *r,
     {
         node = (ngx_http_dav_ext_node_t *) q;
 
-        if (uri->len >= node->len) {
-            if (ngx_memcmp(uri->data, node->data, node->len)) {
-                continue;
-            }
-
-            if (uri->len > node->len) {
-                if (node->data[node->len - 1] != '/') {
-                    continue;
-                }
-
-                if (!node->infinite
-                    && ngx_strlchr(uri->data + node->len,
-                                   uri->data + uri->len - 1, '/'))
-                {
-                    continue;
-                }
-            }
-
-            ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                           "http dav_ext lock found \"%*s\"",
-                           node->len, node->data);
-
-            return node;
-        }
-
-        /* uri->len < node->len */
-
-        if (depth >= 0) {
-            if (ngx_memcmp(node->data, uri->data, uri->len)) {
-                continue;
-            }
-
-            if (uri->data[uri->len - 1] != '/') {
-                continue;
-            }
-
-            if (depth == 0
-                && ngx_strlchr(node->data + uri->len,
-                               node->data + node->len - 1, '/'))
-            {
-                continue;
-            }
-
-            ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                           "http dav_ext lock found \"%*s\"",
-                           node->len, node->data);
-
+        if (node->token == token && ngx_http_dav_ext_lock_covers(node, uri)) {
             return node;
         }
     }
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                   "http dav_ext lock not found");
-
     return NULL;
+}
+
+
+static ngx_uint_t
+ngx_http_dav_ext_submitted(ngx_array_t *tokens, uint32_t token)
+{
+    uint32_t    *t;
+    ngx_uint_t   i;
+
+    t = tokens->elts;
+
+    for (i = 0; i < tokens->nelts; i++) {
+        if (t[i] == token) {
+            return 1;
+        }
+    }
+
+    return 0;
 }
 
 
@@ -636,21 +874,13 @@ ngx_http_dav_ext_content_handler(ngx_http_request_t *r)
         ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                        "http dav_ext lock");
 
-        /*
-         * Body is expected to carry the requested lock type, but
-         * since we only support write/exclusive locks, we ignore it.
-         * Ideally we could throw an error if a lock of another type
-         * is requested, but the amount of work required for that is
-         * not worth it.
-         */
-
-        rc = ngx_http_discard_request_body(r);
-
-        if (rc != NGX_OK) {
+        rc = ngx_http_read_client_request_body(r,
+                                           ngx_http_dav_ext_lock_body_handler);
+        if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
             return rc;
         }
 
-        return ngx_http_dav_ext_lock_handler(r);
+        return NGX_DONE;
 
     case NGX_HTTP_UNLOCK:
 
@@ -674,14 +904,98 @@ ngx_http_dav_ext_content_handler(ngx_http_request_t *r)
 }
 
 
+/*
+ * Parses the request body.  On success the parser is left to be freed by the
+ * caller, as it owns the strings passed to the SAX handlers.  An empty body
+ * is not an error.
+ */
+
+ngx_int_t
+ngx_http_dav_ext_xml_parse(ngx_http_request_t *r, xmlSAXHandler *sax,
+    ngx_http_dav_ext_xml_base_t *base, off_t *len)
+{
+    ngx_buf_t    *b;
+    ngx_int_t     rc;
+    ngx_chain_t  *cl;
+
+    *len = 0;
+
+    sax->initialized = XML_SAX2_MAGIC;
+    sax->internalSubset = ngx_http_dav_ext_xml_doctype;
+
+    base->pctx = xmlCreatePushParserCtxt(sax, base, NULL, 0, NULL);
+    if (base->pctx == NULL) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "xmlCreatePushParserCtxt() failed");
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    /*
+     * Without this libxml2 reports "&" in namespace names as "&#38;".
+     * Clients cannot define entities, as DOCTYPE is rejected.
+     */
+
+    xmlCtxtUseOptions(base->pctx, XML_PARSE_NOENT|XML_PARSE_NONET);
+
+    for (cl = r->request_body->bufs; cl; cl = cl->next) {
+        b = cl->buf;
+
+        if (b->in_file) {
+            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                          "%V client body is in file, "
+                          "you may want to increase client_body_buffer_size",
+                          &r->method_name);
+            rc = NGX_HTTP_REQUEST_ENTITY_TOO_LARGE;
+            goto failed;
+        }
+
+        if (ngx_buf_special(b)) {
+            continue;
+        }
+
+        *len += b->last - b->pos;
+
+        if (xmlParseChunk(base->pctx, (const char *) b->pos, b->last - b->pos,
+                          0))
+        {
+            goto invalid;
+        }
+    }
+
+    if (*len == 0) {
+        return NGX_OK;
+    }
+
+    /* also detects truncated bodies and invalid namespace declarations */
+
+    if (xmlParseChunk(base->pctx, NULL, 0, 1) || !base->pctx->nsWellFormed) {
+        goto invalid;
+    }
+
+    return NGX_OK;
+
+invalid:
+
+    ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                  "%V client body is not well-formed XML", &r->method_name);
+
+    rc = NGX_HTTP_BAD_REQUEST;
+
+failed:
+
+    xmlFreeParserCtxt(base->pctx);
+    base->pctx = NULL;
+
+    return rc;
+}
+
+
 static void
 ngx_http_dav_ext_propfind_handler(ngx_http_request_t *r)
 {
     off_t                        len;
-    ngx_buf_t                   *b;
-    ngx_chain_t                 *cl;
+    ngx_int_t                    rc;
     xmlSAXHandler                sax;
-    xmlParserCtxtPtr             pctx;
     ngx_http_dav_ext_xml_ctx_t   xctx;
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
@@ -691,70 +1005,16 @@ ngx_http_dav_ext_propfind_handler(ngx_http_request_t *r)
     xctx.request = r;
 
     ngx_memzero(&sax, sizeof(xmlSAXHandler));
-
-    sax.initialized = XML_SAX2_MAGIC;
-    sax.internalSubset = ngx_http_dav_ext_xml_doctype;
     sax.startElementNs = ngx_http_dav_ext_propfind_xml_start;
     sax.endElementNs = ngx_http_dav_ext_propfind_xml_end;
 
-    pctx = xmlCreatePushParserCtxt(&sax, &xctx, NULL, 0, NULL);
-    if (pctx == NULL) {
-        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                      "xmlCreatePushParserCtxt() failed");
-        ngx_http_finalize_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
+    rc = ngx_http_dav_ext_xml_parse(r, &sax, &xctx.base, &len);
+    if (rc != NGX_OK) {
+        ngx_http_finalize_request(r, rc);
         return;
     }
 
-    xctx.base.pctx = pctx;
-
-    /*
-     * Without this libxml2 reports "&" in namespace names as "&#38;".
-     * Clients cannot define entities, as DOCTYPE is rejected.
-     */
-
-    xmlCtxtUseOptions(pctx, XML_PARSE_NOENT|XML_PARSE_NONET);
-
-    len = 0;
-
-    for (cl = r->request_body->bufs; cl; cl = cl->next) {
-        b = cl->buf;
-
-        if (b->in_file) {
-            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                          "PROPFIND client body is in file, "
-                          "you may want to increase client_body_buffer_size");
-            xmlFreeParserCtxt(pctx);
-            ngx_http_finalize_request(r,
-                                      NGX_HTTP_REQUEST_ENTITY_TOO_LARGE);
-            return;
-        }
-
-        if (ngx_buf_special(b)) {
-            continue;
-        }
-
-        len += b->last - b->pos;
-
-        if (xmlParseChunk(pctx, (const char *) b->pos, b->last - b->pos, 0)) {
-            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                          "xmlParseChunk() failed");
-            xmlFreeParserCtxt(pctx);
-            ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
-            return;
-        }
-    }
-
-    /* also detects truncated bodies; an empty body is valid */
-
-    if (len && xmlParseChunk(pctx, NULL, 0, 1)) {
-        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                      "PROPFIND client body is not well-formed XML");
-        xmlFreeParserCtxt(pctx);
-        ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
-        return;
-    }
-
-    xmlFreeParserCtxt(pctx);
+    xmlFreeParserCtxt(xctx.base.pctx);
 
     if (xctx.error) {
         ngx_http_finalize_request(r, xctx.error);
@@ -764,8 +1024,9 @@ ngx_http_dav_ext_propfind_handler(ngx_http_request_t *r)
     if (len == 0) {
 
         /*
-         * For easier debugging treat bodiless requests
-         * as if they expect all properties.
+         * RFC4918:
+         * An empty PROPFIND request body MUST be treated as if it were
+         * an 'allprop' request.
          */
 
         xctx.props = NGX_HTTP_DAV_EXT_PROP_ALL;
@@ -1170,9 +1431,11 @@ static ngx_int_t
 ngx_http_dav_ext_set_locks(ngx_http_request_t *r,
     ngx_http_dav_ext_entry_t *entry)
 {
-    ngx_http_dav_ext_node_t      *node;
-    ngx_http_dav_ext_lock_t      *lock;
-    ngx_http_dav_ext_loc_conf_t  *dlcf;
+    ngx_queue_t                   *q;
+    ngx_http_dav_ext_node_t       *node;
+    ngx_http_dav_ext_lock_t       *lock;
+    ngx_http_dav_ext_loc_conf_t   *dlcf;
+    ngx_http_dav_ext_lock_info_t  *info;
 
     dlcf = ngx_http_get_module_loc_conf(r, ngx_http_dav_ext_module);
 
@@ -1187,26 +1450,69 @@ ngx_http_dav_ext_set_locks(ngx_http_request_t *r,
 
     ngx_shmtx_lock(&lock->shpool->mutex);
 
-    node = ngx_http_dav_ext_lock_lookup(r, lock, &entry->uri, -1);
-    if (node == NULL) {
-        ngx_shmtx_unlock(&lock->shpool->mutex);
-        return NGX_OK;
+    ngx_http_dav_ext_lock_expire(lock);
+
+    for (q = ngx_queue_head(&lock->sh->queue);
+         q != ngx_queue_sentinel(&lock->sh->queue);
+         q = ngx_queue_next(q))
+    {
+        node = (ngx_http_dav_ext_node_t *) q;
+
+        if (!ngx_http_dav_ext_lock_covers(node, &entry->uri)) {
+            continue;
+        }
+
+        if (entry->locks == NULL) {
+            entry->locks = ngx_array_create(r->pool, 1,
+                                        sizeof(ngx_http_dav_ext_lock_info_t));
+            if (entry->locks == NULL) {
+                goto failed;
+            }
+        }
+
+        info = ngx_array_push(entry->locks);
+        if (info == NULL) {
+            goto failed;
+        }
+
+        if (ngx_http_dav_ext_copy_lock(r, node, info) != NGX_OK) {
+            goto failed;
+        }
     }
 
-    entry->lock_infinite = node->infinite ? 1 : 0;
-    entry->lock_expire = node->expire;
-    entry->lock_token = node->token;
+    ngx_shmtx_unlock(&lock->shpool->mutex);
 
-    entry->lock_root.data = ngx_pnalloc(r->pool, node->len);
-    if (entry->lock_root.data == NULL) {
-        ngx_shmtx_unlock(&lock->shpool->mutex);
+    return NGX_OK;
+
+failed:
+
+    ngx_shmtx_unlock(&lock->shpool->mutex);
+
+    return NGX_ERROR;
+}
+
+
+static ngx_int_t
+ngx_http_dav_ext_copy_lock(ngx_http_request_t *r,
+    ngx_http_dav_ext_node_t *node, ngx_http_dav_ext_lock_info_t *info)
+{
+    u_char  *p;
+
+    p = ngx_pnalloc(r->pool, node->len + node->owner_len);
+    if (p == NULL) {
         return NGX_ERROR;
     }
 
-    ngx_memcpy(entry->lock_root.data, node->data, node->len);
-    entry->lock_root.len = node->len;
+    ngx_memcpy(p, node->data, node->len + node->owner_len);
 
-    ngx_shmtx_unlock(&lock->shpool->mutex);
+    info->root.data = p;
+    info->root.len = node->len;
+    info->owner.data = p + node->len;
+    info->owner.len = node->owner_len;
+    info->expire = node->expire;
+    info->token = node->token;
+    info->infinite = node->infinite;
+    info->shared = node->shared;
 
     return NGX_OK;
 }
@@ -1300,21 +1606,277 @@ ngx_http_dav_ext_propfind_response(ngx_http_request_t *r, ngx_array_t *entries,
 }
 
 
-static ngx_int_t
-ngx_http_dav_ext_lock_handler(ngx_http_request_t *r)
+static void
+ngx_http_dav_ext_lock_body_handler(ngx_http_request_t *r)
 {
-    u_char                       *last;
-    size_t                        n, root;
-    time_t                        now;
-    uint32_t                      token, new_token;
-    ngx_fd_t                      fd;
-    ngx_int_t                     rc, depth;
-    ngx_str_t                     path;
-    ngx_uint_t                    status;
-    ngx_file_info_t               fi;
-    ngx_http_dav_ext_lock_t      *lock;
-    ngx_http_dav_ext_node_t      *node;
-    ngx_http_dav_ext_loc_conf_t  *dlcf;
+    off_t                         len;
+    ngx_int_t                     rc;
+    ngx_uint_t                    scope;
+    xmlSAXHandler                 sax;
+    ngx_http_dav_ext_lock_ctx_t   lctx;
+
+    ngx_memzero(&lctx, sizeof(ngx_http_dav_ext_lock_ctx_t));
+    lctx.request = r;
+
+    ngx_memzero(&sax, sizeof(xmlSAXHandler));
+    sax.startElementNs = ngx_http_dav_ext_lock_xml_start;
+    sax.endElementNs = ngx_http_dav_ext_lock_xml_end;
+    sax.characters = ngx_http_dav_ext_lock_xml_text;
+    sax.ignorableWhitespace = ngx_http_dav_ext_lock_xml_text;
+
+    rc = ngx_http_dav_ext_xml_parse(r, &sax, &lctx.base, &len);
+    if (rc != NGX_OK) {
+        ngx_http_finalize_request(r, rc);
+        return;
+    }
+
+    xmlFreeParserCtxt(lctx.base.pctx);
+
+    if (lctx.error) {
+        ngx_http_finalize_request(r, lctx.error);
+        return;
+    }
+
+    if (len == 0) {
+        ngx_http_finalize_request(r, ngx_http_dav_ext_lock_refresh(r));
+        return;
+    }
+
+    scope = lctx.nodes & (NGX_HTTP_DAV_EXT_LOCK_EXCLUSIVE
+                          |NGX_HTTP_DAV_EXT_LOCK_SHARED);
+
+    if (!(lctx.nodes & NGX_HTTP_DAV_EXT_LOCK_WRITE)
+        || (scope != NGX_HTTP_DAV_EXT_LOCK_EXCLUSIVE
+            && scope != NGX_HTTP_DAV_EXT_LOCK_SHARED))
+    {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "client requested unsupported lock scope or type");
+        ngx_http_finalize_request(r, 422 /* Unprocessable Entity */);
+        return;
+    }
+
+    ngx_http_finalize_request(r, ngx_http_dav_ext_lock_create(r, &lctx));
+}
+
+
+static void
+ngx_http_dav_ext_lock_xml_start(void *data, const xmlChar *localname,
+    const xmlChar *prefix, const xmlChar *uri, int nb_namespaces,
+    const xmlChar **namespaces, int nb_attributes, int nb_defaulted,
+    const xmlChar **attributes)
+{
+    ngx_http_dav_ext_lock_ctx_t *lctx = data;
+
+    int          i;
+    u_char       buf[sizeof(" xmlns:a=\"") + NGX_INT_T_LEN], *p;
+    ngx_uint_t   dav, xml;
+
+    dav = (uri != NULL && ngx_strcmp(uri, "DAV:") == 0);
+
+    lctx->level++;
+
+    if (lctx->level == 1) {
+        if (!dav || ngx_strcmp(localname, "lockinfo") != 0) {
+            ngx_log_error(NGX_LOG_ERR, lctx->request->connection->log, 0,
+                          "LOCK root element is not DAV:lockinfo");
+            lctx->error = NGX_HTTP_BAD_REQUEST;
+        }
+
+        return;
+    }
+
+    if (lctx->level == 2) {
+        if (!dav) {
+            return;
+        }
+
+        if (ngx_strcmp(localname, "lockscope") == 0) {
+            lctx->nodes |= NGX_HTTP_DAV_EXT_LOCK_SCOPE;
+            return;
+        }
+
+        if (ngx_strcmp(localname, "locktype") == 0) {
+            lctx->nodes |= NGX_HTTP_DAV_EXT_LOCK_TYPE;
+            return;
+        }
+
+        if (ngx_strcmp(localname, "owner") != 0 || lctx->owner.len) {
+            return;
+        }
+
+        lctx->nodes |= NGX_HTTP_DAV_EXT_LOCK_OWNER;
+
+        ngx_http_dav_ext_owner_add(lctx, (u_char *) "<D:owner", 8, 0);
+
+    } else if (lctx->nodes & NGX_HTTP_DAV_EXT_LOCK_OWNER) {
+
+        /* namespaces are declared in place, client prefixes are not kept */
+
+        ngx_http_dav_ext_owner_add(lctx, (u_char *) "<", 1, 0);
+        ngx_http_dav_ext_owner_add(lctx, localname, ngx_strlen(localname), 0);
+        ngx_http_dav_ext_owner_add(lctx, (u_char *) " xmlns=\"", 8, 0);
+
+        if (uri) {
+            ngx_http_dav_ext_owner_add(lctx, uri, ngx_strlen(uri), 1);
+        }
+
+        ngx_http_dav_ext_owner_add(lctx, (u_char *) "\"", 1, 0);
+
+    } else {
+
+        if (lctx->level == 3 && dav) {
+            if (lctx->nodes & NGX_HTTP_DAV_EXT_LOCK_SCOPE) {
+                if (ngx_strcmp(localname, "exclusive") == 0) {
+                    lctx->nodes |= NGX_HTTP_DAV_EXT_LOCK_EXCLUSIVE;
+
+                } else if (ngx_strcmp(localname, "shared") == 0) {
+                    lctx->nodes |= NGX_HTTP_DAV_EXT_LOCK_SHARED;
+                }
+
+            } else if ((lctx->nodes & NGX_HTTP_DAV_EXT_LOCK_TYPE)
+                       && ngx_strcmp(localname, "write") == 0)
+            {
+                lctx->nodes |= NGX_HTTP_DAV_EXT_LOCK_WRITE;
+            }
+        }
+
+        return;
+    }
+
+    /* attributes: localname, prefix, uri, value, end */
+
+    for (i = 0; i < nb_attributes; i++, attributes += 5) {
+
+        xml = (attributes[1] && ngx_strcmp(attributes[1], "xml") == 0);
+
+        if (xml) {
+            ngx_http_dav_ext_owner_add(lctx, (u_char *) " xml:", 5, 0);
+
+        } else if (attributes[2]) {
+            p = ngx_sprintf(buf, " xmlns:a%d=\"", i);
+            ngx_http_dav_ext_owner_add(lctx, buf, p - buf, 0);
+            ngx_http_dav_ext_owner_add(lctx, attributes[2],
+                                       ngx_strlen(attributes[2]), 1);
+
+            p = ngx_sprintf(buf, "\" a%d:", i);
+            ngx_http_dav_ext_owner_add(lctx, buf, p - buf, 0);
+
+        } else {
+            ngx_http_dav_ext_owner_add(lctx, (u_char *) " ", 1, 0);
+        }
+
+        ngx_http_dav_ext_owner_add(lctx, attributes[0],
+                                   ngx_strlen(attributes[0]), 0);
+        ngx_http_dav_ext_owner_add(lctx, (u_char *) "=\"", 2, 0);
+        ngx_http_dav_ext_owner_add(lctx, attributes[3],
+                                   attributes[4] - attributes[3], 1);
+        ngx_http_dav_ext_owner_add(lctx, (u_char *) "\"", 1, 0);
+    }
+
+    ngx_http_dav_ext_owner_add(lctx, (u_char *) ">", 1, 0);
+}
+
+
+static void
+ngx_http_dav_ext_lock_xml_end(void *data, const xmlChar *localname,
+    const xmlChar *prefix, const xmlChar *uri)
+{
+    ngx_http_dav_ext_lock_ctx_t *lctx = data;
+
+    if (lctx->nodes & NGX_HTTP_DAV_EXT_LOCK_OWNER) {
+
+        if (lctx->level == 2) {
+            ngx_http_dav_ext_owner_add(lctx, (u_char *) "</D:owner>\n", 11, 0);
+
+        } else {
+            ngx_http_dav_ext_owner_add(lctx, (u_char *) "</", 2, 0);
+            ngx_http_dav_ext_owner_add(lctx, localname, ngx_strlen(localname),
+                                       0);
+            ngx_http_dav_ext_owner_add(lctx, (u_char *) ">", 1, 0);
+        }
+    }
+
+    if (lctx->level-- == 2) {
+        lctx->nodes &= ~(NGX_HTTP_DAV_EXT_LOCK_SCOPE
+                         |NGX_HTTP_DAV_EXT_LOCK_TYPE
+                         |NGX_HTTP_DAV_EXT_LOCK_OWNER);
+    }
+}
+
+
+static void
+ngx_http_dav_ext_lock_xml_text(void *data, const xmlChar *text, int len)
+{
+    ngx_http_dav_ext_lock_ctx_t *lctx = data;
+
+    if (lctx->nodes & NGX_HTTP_DAV_EXT_LOCK_OWNER) {
+        ngx_http_dav_ext_owner_add(lctx, text, len, 1);
+    }
+}
+
+
+static void
+ngx_http_dav_ext_owner_add(ngx_http_dav_ext_lock_ctx_t *lctx,
+    const u_char *data, size_t len, ngx_uint_t escape)
+{
+    size_t   n;
+    u_char  *p;
+
+    if (lctx->error) {
+        return;
+    }
+
+    if (lctx->owner.data == NULL) {
+        lctx->owner.data = ngx_pnalloc(lctx->request->pool,
+                                       NGX_HTTP_DAV_EXT_MAX_OWNER);
+        if (lctx->owner.data == NULL) {
+            lctx->error = NGX_HTTP_INTERNAL_SERVER_ERROR;
+            return;
+        }
+    }
+
+    n = len;
+
+    if (escape) {
+        n += ngx_escape_html(NULL, (u_char *) data, len);
+    }
+
+    if (n > NGX_HTTP_DAV_EXT_MAX_OWNER - lctx->owner.len) {
+        ngx_log_error(NGX_LOG_ERR, lctx->request->connection->log, 0,
+                      "too large owner in LOCK request");
+        lctx->error = NGX_HTTP_REQUEST_ENTITY_TOO_LARGE;
+        return;
+    }
+
+    p = lctx->owner.data + lctx->owner.len;
+
+    if (escape) {
+        (void) ngx_escape_html(p, (u_char *) data, len);
+
+    } else {
+        ngx_memcpy(p, data, len);
+    }
+
+    lctx->owner.len += n;
+}
+
+
+static ngx_int_t
+ngx_http_dav_ext_lock_create(ngx_http_request_t *r,
+    ngx_http_dav_ext_lock_ctx_t *lctx)
+{
+    size_t                         n, root;
+    uint32_t                       token;
+    ngx_fd_t                       fd;
+    ngx_int_t                      rc, depth;
+    ngx_str_t                      path;
+    ngx_uint_t                     status, shared;
+    ngx_queue_t                   *q;
+    ngx_file_info_t                fi;
+    ngx_http_dav_ext_lock_t       *lock;
+    ngx_http_dav_ext_node_t       *node;
+    ngx_http_dav_ext_loc_conf_t   *dlcf;
+    ngx_http_dav_ext_lock_info_t   info;
 
     if (r->uri.len == 0) {
         return NGX_HTTP_BAD_REQUEST;
@@ -1329,9 +1891,9 @@ ngx_http_dav_ext_lock_handler(ngx_http_request_t *r)
      * MUST act as if a "Depth:infinity" had been submitted.
      */
 
-    rc = ngx_http_dav_ext_depth(r, NGX_MAX_INT_T_VALUE);
+    depth = ngx_http_dav_ext_depth(r, NGX_MAX_INT_T_VALUE);
 
-    if (rc == NGX_ERROR || rc == 1) {
+    if (depth == NGX_ERROR || depth == 1) {
 
         /*
          * RFC4918:
@@ -1342,46 +1904,37 @@ ngx_http_dav_ext_lock_handler(ngx_http_request_t *r)
         return NGX_HTTP_BAD_REQUEST;
     }
 
-    depth = rc;
-
-    token = ngx_http_dav_ext_if(r, &r->uri);
+    shared = (lctx->nodes & NGX_HTTP_DAV_EXT_LOCK_SHARED) ? 1 : 0;
 
     do {
-        new_token = ngx_random();
-    } while (new_token == 0);
-
-    now = ngx_time();
+        token = ngx_random();
+    } while (token == 0);
 
     ngx_shmtx_lock(&lock->shpool->mutex);
 
-    node = ngx_http_dav_ext_lock_lookup(r, lock, &r->uri, depth);
+    ngx_http_dav_ext_lock_expire(lock);
 
-    if (node) {
-        if (token == 0) {
+    for (q = ngx_queue_head(&lock->sh->queue);
+         q != ngx_queue_sentinel(&lock->sh->queue);
+         q = ngx_queue_next(q))
+    {
+        node = (ngx_http_dav_ext_node_t *) q;
+
+        /* only shared locks are compatible with each other */
+
+        if (shared && node->shared) {
+            continue;
+        }
+
+        if (ngx_http_dav_ext_lock_covers(node, &r->uri)
+            || ngx_http_dav_ext_lock_below(node, &r->uri, depth ? 1 : 0))
+        {
             ngx_shmtx_unlock(&lock->shpool->mutex);
             return 423; /* Locked */
         }
-
-        if (node->token != token) {
-            ngx_shmtx_unlock(&lock->shpool->mutex);
-            return NGX_HTTP_PRECONDITION_FAILED;
-        }
-
-        ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                       "http dav_ext refresh lock");
-
-        node->expire = now + lock->timeout;
-
-        ngx_queue_remove(&node->queue);
-        ngx_queue_insert_tail(&lock->sh->queue, &node->queue);
-
-        ngx_shmtx_unlock(&lock->shpool->mutex);
-
-        return ngx_http_dav_ext_lock_response(r, NGX_HTTP_OK, lock->timeout,
-                                              depth, token);
     }
 
-    n = sizeof(ngx_http_dav_ext_node_t) + r->uri.len - 1;
+    n = offsetof(ngx_http_dav_ext_node_t, data) + r->uri.len + lctx->owner.len;
 
     node = ngx_slab_alloc_locked(lock->shpool, n);
     if (node == NULL) {
@@ -1389,29 +1942,37 @@ ngx_http_dav_ext_lock_handler(ngx_http_request_t *r)
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
-    ngx_memzero(node, sizeof(ngx_http_dav_ext_node_t));
-
-    ngx_memcpy(&node->data, r->uri.data, r->uri.len);
-
+    node->token = token;
+    node->expire = ngx_time() + lock->timeout;
+    node->infinite = depth ? 1 : 0;
+    node->shared = shared;
     node->len = r->uri.len;
-    node->token = new_token;
-    node->expire = now + lock->timeout;
-    node->infinite = (depth ? 1 : 0);
+    node->owner_len = lctx->owner.len;
+
+    ngx_memcpy(node->data, r->uri.data, r->uri.len);
+
+    if (lctx->owner.len) {
+        ngx_memcpy(node->data + r->uri.len, lctx->owner.data, lctx->owner.len);
+    }
 
     ngx_queue_insert_tail(&lock->sh->queue, &node->queue);
 
+    rc = ngx_http_dav_ext_copy_lock(r, node, &info);
+
     ngx_shmtx_unlock(&lock->shpool->mutex);
 
-    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                   "http dav_ext add lock");
-
-    last = ngx_http_map_uri_to_path(r, &path, &root, 0);
-    if (last == NULL) {
+    if (rc != NGX_OK) {
         rc = NGX_HTTP_INTERNAL_SERVER_ERROR;
         goto rollback;
     }
 
-    *last = '\0';
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                   "http dav_ext add lock");
+
+    if (ngx_http_map_uri_to_path(r, &path, &root, 0) == NULL) {
+        rc = NGX_HTTP_INTERNAL_SERVER_ERROR;
+        goto rollback;
+    }
 
     status = NGX_HTTP_OK;
 
@@ -1452,34 +2013,111 @@ ngx_http_dav_ext_lock_handler(ngx_http_request_t *r)
         status = NGX_HTTP_CREATED;
     }
 
-    return ngx_http_dav_ext_lock_response(r, status, lock->timeout, depth,
-                                          new_token);
+    return ngx_http_dav_ext_lock_response(r, status, &info, 0);
 
 rollback:
 
     /*
-     * The lock node was already queued above; remove it again so a failed
-     * LOCK request never leaves a stale lock behind.
+     * Remove the lock again, so a failed LOCK request never leaves it behind.
+     * It is looked up, as another process may have removed it meanwhile.
      */
 
     ngx_shmtx_lock(&lock->shpool->mutex);
-    ngx_queue_remove(&node->queue);
-    ngx_slab_free_locked(lock->shpool, node);
+
+    node = ngx_http_dav_ext_lock_find(lock, token, &r->uri);
+
+    if (node) {
+        ngx_queue_remove(&node->queue);
+        ngx_slab_free_locked(lock->shpool, node);
+    }
+
     ngx_shmtx_unlock(&lock->shpool->mutex);
 
     return rc;
 }
 
 
+/*
+ * RFC4918, 9.10.2:
+ * A lock is refreshed by a LOCK request without a body, the lock is
+ * identified by the "If" header.
+ */
+
+static ngx_int_t
+ngx_http_dav_ext_lock_refresh(ngx_http_request_t *r)
+{
+    uint32_t                      *token;
+    ngx_int_t                      rc;
+    ngx_uint_t                     i;
+    ngx_array_t                    tokens;
+    ngx_http_dav_ext_lock_t       *lock;
+    ngx_http_dav_ext_node_t       *node;
+    ngx_http_dav_ext_loc_conf_t   *dlcf;
+    ngx_http_dav_ext_lock_info_t   info;
+
+    if (ngx_array_init(&tokens, r->pool, 4, sizeof(uint32_t)) != NGX_OK) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    /* the conditions were already evaluated in the precontent phase */
+
+    rc = ngx_http_dav_ext_if(r, &tokens, 0);
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
+    if (tokens.nelts == 0) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "client sent LOCK without body and lock token");
+        return NGX_HTTP_BAD_REQUEST;
+    }
+
+    dlcf = ngx_http_get_module_loc_conf(r, ngx_http_dav_ext_module);
+    lock = dlcf->shm_zone->data;
+
+    token = tokens.elts;
+    node = NULL;
+
+    ngx_shmtx_lock(&lock->shpool->mutex);
+
+    for (i = 0; i < tokens.nelts && node == NULL; i++) {
+        node = ngx_http_dav_ext_lock_find(lock, token[i], &r->uri);
+    }
+
+    if (node == NULL) {
+        ngx_shmtx_unlock(&lock->shpool->mutex);
+        return NGX_HTTP_PRECONDITION_FAILED;
+    }
+
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                   "http dav_ext refresh lock");
+
+    node->expire = ngx_time() + lock->timeout;
+
+    ngx_queue_remove(&node->queue);
+    ngx_queue_insert_tail(&lock->sh->queue, &node->queue);
+
+    rc = ngx_http_dav_ext_copy_lock(r, node, &info);
+
+    ngx_shmtx_unlock(&lock->shpool->mutex);
+
+    if (rc != NGX_OK) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    return ngx_http_dav_ext_lock_response(r, NGX_HTTP_OK, &info, 1);
+}
+
+
 static ngx_int_t
 ngx_http_dav_ext_lock_response(ngx_http_request_t *r, ngx_uint_t status,
-    time_t timeout, ngx_uint_t depth, uint32_t token)
+    ngx_http_dav_ext_lock_info_t *info, ngx_uint_t refresh)
 {
     size_t                     len;
-    time_t                     now;
     u_char                    *p;
     ngx_int_t                  rc;
     ngx_buf_t                 *b;
+    ngx_array_t                locks;
     ngx_chain_t                cl;
     ngx_table_elt_t           *h;
     ngx_http_dav_ext_entry_t   entry;
@@ -1491,14 +2129,13 @@ ngx_http_dav_ext_lock_response(ngx_http_request_t *r, ngx_uint_t status,
     static u_char tail[] =
         "</D:prop>\n";
 
-    now = ngx_time();
-
     ngx_memzero(&entry, sizeof(ngx_http_dav_ext_entry_t));
+    ngx_memzero(&locks, sizeof(ngx_array_t));
 
-    entry.lock_expire = now + timeout;
-    entry.lock_root = r->uri;
-    entry.lock_infinite = depth ? 1 : 0;
-    entry.lock_token = token;
+    locks.elts = info;
+    locks.nelts = 1;
+
+    entry.locks = &locks;
 
     len = sizeof(head) - 1
           + ngx_http_dav_ext_format_lockdiscovery(r, NULL, &entry)
@@ -1529,6 +2166,14 @@ ngx_http_dav_ext_lock_response(ngx_http_request_t *r, ngx_uint_t status,
 
     ngx_str_set(&r->headers_out.charset, "utf-8");
 
+    /* preconditions were already checked, before the lock was created */
+
+    r->disable_not_modified = 1;
+
+    if (refresh) {
+        goto send;
+    }
+
     h = ngx_list_push(&r->headers_out.headers);
     if (h == NULL) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
@@ -1536,14 +2181,18 @@ ngx_http_dav_ext_lock_response(ngx_http_request_t *r, ngx_uint_t status,
 
     ngx_str_set(&h->key, "Lock-Token");
 
-    p = ngx_pnalloc(r->pool, ngx_http_dav_ext_format_token(NULL, token, 1));
+    p = ngx_pnalloc(r->pool, ngx_http_dav_ext_format_token(NULL, info->token,
+                                                       1));
     if (p == NULL) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
     h->value.data = p;
-    h->value.len = (u_char *) ngx_http_dav_ext_format_token(p, token, 1) - p;
+    h->value.len = (u_char *) ngx_http_dav_ext_format_token(p, info->token, 1)
+                   - p;
     h->hash = 1;
+
+send:
 
     rc = ngx_http_send_header(r);
 
@@ -1574,9 +2223,9 @@ ngx_http_dav_ext_unlock_handler(ngx_http_request_t *r)
 
     ngx_shmtx_lock(&lock->shpool->mutex);
 
-    node = ngx_http_dav_ext_lock_lookup(r, lock, &r->uri, -1);
+    node = ngx_http_dav_ext_lock_find(lock, token, &r->uri);
 
-    if (node == NULL || node->token != token) {
+    if (node == NULL) {
         ngx_shmtx_unlock(&lock->shpool->mutex);
         return NGX_HTTP_CONFLICT;
     }
@@ -1631,16 +2280,15 @@ ngx_http_dav_ext_depth(ngx_http_request_t *r, ngx_int_t default_depth)
 }
 
 
-static uint32_t
-ngx_http_dav_ext_lock_token(ngx_http_request_t *r)
+static ngx_table_elt_t *
+ngx_http_dav_ext_find_header(ngx_http_request_t *r, char *name)
 {
-    u_char           *p, ch;
-    uint32_t          token;
-    ngx_uint_t        i, n;
+    size_t            len;
+    ngx_uint_t        i;
     ngx_list_part_t  *part;
     ngx_table_elt_t  *header;
 
-    static u_char name[] = "lock-token";
+    len = ngx_strlen(name);
 
     part = &r->headers_in.headers.part;
     header = part->elts;
@@ -1657,218 +2305,446 @@ ngx_http_dav_ext_lock_token(ngx_http_request_t *r)
             i = 0;
         }
 
-        for (n = 0; n < sizeof(name) - 1 && n < header[i].key.len; n++) {
-            ch = header[i].key.data[n];
+        if (header[i].key.len == len
+            && ngx_strncasecmp(header[i].key.data, (u_char *) name, len) == 0)
+        {
+            return &header[i];
+        }
+    }
 
-            if (ch >= 'A' && ch <= 'Z') {
-                ch |= 0x20;
+    return NULL;
+}
+
+
+/* returns 0 for anything but a token of this module */
+
+static uint32_t
+ngx_http_dav_ext_parse_token(u_char *p, size_t len)
+{
+    u_char      ch;
+    uint32_t    token;
+    ngx_uint_t  n;
+
+    if (len != sizeof("urn:deadbeef") - 1 || ngx_strncmp(p, "urn:", 4) != 0) {
+        return 0;
+    }
+
+    p += 4;
+    token = 0;
+
+    for (n = 0; n < 8; n++) {
+        ch = *p++;
+
+        if (ch >= '0' && ch <= '9') {
+            token = token * 16 + (ch - '0');
+            continue;
+        }
+
+        ch = (u_char) (ch | 0x20);
+
+        if (ch >= 'a' && ch <= 'f') {
+            token = token * 16 + (ch - 'a' + 10);
+            continue;
+        }
+
+        return 0;
+    }
+
+    return token;
+}
+
+
+static uint32_t
+ngx_http_dav_ext_lock_token(ngx_http_request_t *r)
+{
+    ngx_str_t        *value;
+    ngx_table_elt_t  *header;
+
+    header = ngx_http_dav_ext_find_header(r, "lock-token");
+    if (header == NULL) {
+        return 0;
+    }
+
+    value = &header->value;
+
+    if (value->len < 2
+        || value->data[0] != '<' || value->data[value->len - 1] != '>')
+    {
+        return 0;
+    }
+
+    return ngx_http_dav_ext_parse_token(value->data + 1, value->len - 2);
+}
+
+
+/*
+ * RFC4918, 10.4:
+ * The "If" header is a disjunction of lists, each list is a conjunction
+ * of conditions.  A list applies to the resource given by the preceding tag
+ * or, without a tag, to the request URI.  All lock tokens in the header are
+ * considered submitted, no matter how their conditions evaluate.
+ */
+
+static ngx_int_t
+ngx_http_dav_ext_if(ngx_http_request_t *r, ngx_array_t *tokens,
+    ngx_uint_t evaluate)
+{
+    u_char           *p, *q, *last;
+    uint32_t          token, *t;
+    ngx_str_t         uri;
+    ngx_uint_t        local, not, match, list, result, n;
+    ngx_table_elt_t  *header;
+
+    header = ngx_http_dav_ext_find_header(r, "if");
+    if (header == NULL) {
+        return NGX_OK;
+    }
+
+    p = header->value.data;
+    last = p + header->value.len;
+
+    uri = r->uri;
+    local = 1;
+    result = 0;
+
+#define ngx_http_dav_ext_skip_ws(p, last)                                     \
+    while (p < last && (*p == ' ' || *p == '\t')) { p++; }
+
+    ngx_http_dav_ext_skip_ws(p, last);
+
+    if (p == last) {
+        goto invalid;
+    }
+
+    while (p < last) {
+
+        if (*p == '<') {
+            q = ngx_strlchr(p, last, '>');
+            if (q == NULL) {
+                goto invalid;
             }
 
-            if (name[n] != ch) {
+            uri.data = p + 1;
+            uri.len = q - uri.data;
+
+            /* nothing is known about resources of other servers */
+
+            local = (ngx_http_dav_ext_local_uri(r, &uri) == NGX_OK);
+
+            p = q + 1;
+            ngx_http_dav_ext_skip_ws(p, last);
+        }
+
+        if (p == last || *p != '(') {
+            goto invalid;
+        }
+
+        p++;
+        list = 1;
+
+        for (n = 0; /* void */ ; n++) {
+
+            ngx_http_dav_ext_skip_ws(p, last);
+
+            if (p < last && *p == ')') {
+                p++;
                 break;
             }
-        }
 
-        if (n == sizeof(name) - 1 && n == header[i].key.len) {
-            p = header[i].value.data;
+            not = 0;
 
-            if (ngx_strncmp(p, "<urn:", 5)) {
-                return 0;
+            if (last - p > 3 && ngx_strncasecmp(p, (u_char *) "Not", 3) == 0) {
+                not = 1;
+                p += 3;
+                ngx_http_dav_ext_skip_ws(p, last);
             }
 
-            p += 5;
-            token = 0;
+            if (p == last) {
+                goto invalid;
+            }
 
-            for (n = 0; n < 8; n++) {
-                ch = *p++;
-
-                if (ch >= '0' && ch <= '9') {
-                    token = token * 16 + (ch - '0');
-                    continue;
+            if (*p == '<') {
+                q = ngx_strlchr(p, last, '>');
+                if (q == NULL) {
+                    goto invalid;
                 }
 
-                ch = (u_char) (ch | 0x20);
+                match = 0;
+                token = ngx_http_dav_ext_parse_token(p + 1, q - p - 1);
 
-                if (ch >= 'a' && ch <= 'f') {
-                    token = token * 16 + (ch - 'a' + 10);
-                    continue;
+                if (token) {
+                    t = ngx_array_push(tokens);
+                    if (t == NULL) {
+                        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+                    }
+
+                    *t = token;
+
+                    match = evaluate && local
+                            && ngx_http_dav_ext_if_token(r, &uri, token);
                 }
 
-                return 0;
+                p = q + 1;
+
+            } else if (*p == '[') {
+
+                /* the tag itself may contain "]" */
+
+                q = ngx_strlchr(p, last, '"');
+                if (q) {
+                    q = ngx_strlchr(q + 1, last, '"');
+                }
+
+                if (q == NULL || q + 1 == last || q[1] != ']') {
+                    goto invalid;
+                }
+
+                match = evaluate && local
+                        && ngx_http_dav_ext_if_etag(r, &uri, p + 1, q - p);
+
+                p = q + 2;
+
+            } else {
+                goto invalid;
             }
 
-            if (*p != '>') {
-                return 0;
+            if (match == not) {
+                list = 0;
             }
-
-            return token;
         }
+
+        if (n == 0) {
+            goto invalid;
+        }
+
+        if (list) {
+            result = 1;
+        }
+
+        ngx_http_dav_ext_skip_ws(p, last);
+    }
+
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                   "http dav_ext if: %ui", result);
+
+    if (evaluate && !result) {
+        return NGX_HTTP_PRECONDITION_FAILED;
+    }
+
+    return NGX_OK;
+
+invalid:
+
+    ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                  "client sent invalid \"If\" header: \"%V\"", &header->value);
+
+    return NGX_HTTP_BAD_REQUEST;
+}
+
+
+static ngx_uint_t
+ngx_http_dav_ext_if_token(ngx_http_request_t *r, ngx_str_t *uri,
+    uint32_t token)
+{
+    ngx_uint_t                    found;
+    ngx_http_dav_ext_lock_t      *lock;
+    ngx_http_dav_ext_loc_conf_t  *dlcf;
+
+    dlcf = ngx_http_get_module_loc_conf(r, ngx_http_dav_ext_module);
+
+    if (dlcf->shm_zone == NULL) {
+        return 0;
+    }
+
+    lock = dlcf->shm_zone->data;
+
+    ngx_shmtx_lock(&lock->shpool->mutex);
+    found = (ngx_http_dav_ext_lock_find(lock, token, uri) != NULL);
+    ngx_shmtx_unlock(&lock->shpool->mutex);
+
+    return found;
+}
+
+
+static ngx_uint_t
+ngx_http_dav_ext_if_etag(ngx_http_request_t *r, ngx_str_t *uri, u_char *data,
+    size_t len)
+{
+    ngx_str_t  etag;
+
+    /* weak tags never match, as the strong comparison is used */
+
+    return ngx_http_dav_ext_get_etag(r, uri, &etag) == NGX_OK
+           && etag.len == len
+           && ngx_memcmp(etag.data, data, len) == 0;
+}
+
+
+/*
+ * "If-Match" and "If-None-Match" of requests that modify a resource,
+ * nginx itself only handles them for GET and HEAD.
+ */
+
+static ngx_int_t
+ngx_http_dav_ext_preconditions(ngx_http_request_t *r)
+{
+    ngx_int_t         rc;
+    ngx_str_t         etag;
+    ngx_table_elt_t  *match, *none;
+
+    match = r->headers_in.if_match;
+    none = r->headers_in.if_none_match;
+
+    if (match == NULL && none == NULL) {
+        return NGX_OK;
+    }
+
+    rc = ngx_http_dav_ext_get_etag(r, &r->uri, &etag);
+
+    if (rc == NGX_ERROR) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    if (match
+        && (rc != NGX_OK || !ngx_http_dav_ext_etag_list(match, &etag, 0)))
+    {
+        return NGX_HTTP_PRECONDITION_FAILED;
+    }
+
+    if (none && rc == NGX_OK && ngx_http_dav_ext_etag_list(none, &etag, 1)) {
+        return NGX_HTTP_PRECONDITION_FAILED;
+    }
+
+    return NGX_OK;
+}
+
+
+static ngx_uint_t
+ngx_http_dav_ext_etag_list(ngx_table_elt_t *header, ngx_str_t *etag,
+    ngx_uint_t weak)
+{
+    u_char      *p, *q, *last;
+    ngx_uint_t   is_weak;
+
+    while (header) {
+        p = header->value.data;
+        last = p + header->value.len;
+
+        if (header->value.len == 1 && *p == '*') {
+            return 1;
+        }
+
+        while (p < last) {
+
+            if (*p == ' ' || *p == '\t' || *p == ',') {
+                p++;
+                continue;
+            }
+
+            is_weak = 0;
+
+            if (last - p > 2 && p[0] == 'W' && p[1] == '/') {
+                is_weak = 1;
+                p += 2;
+            }
+
+            if (*p != '"') {
+                break;
+            }
+
+            q = ngx_strlchr(p + 1, last, '"');
+            if (q == NULL) {
+                break;
+            }
+
+            q++;
+
+            if ((weak || !is_weak)
+                && etag->len == (size_t) (q - p)
+                && ngx_memcmp(etag->data, p, etag->len) == 0)
+            {
+                return 1;
+            }
+
+            p = q;
+        }
+
+#if (nginx_version >= 1023000)
+        header = header->next;
+#else
+        header = NULL;
+#endif
     }
 
     return 0;
 }
 
 
-static uint32_t
-ngx_http_dav_ext_if(ngx_http_request_t *r, ngx_str_t *uri)
+/*
+ * Returns NGX_DECLINED if there is no such resource; the tag of a collection
+ * is empty.
+ */
+
+static ngx_int_t
+ngx_http_dav_ext_get_etag(ngx_http_request_t *r, ngx_str_t *uri,
+    ngx_str_t *etag)
 {
-    u_char           *p, ch;
-    uint32_t          token;
-    ngx_str_t         tag;
-    ngx_uint_t        i, n;
-    ngx_list_part_t  *part;
-    ngx_table_elt_t  *header;
+    size_t                     root;
+    u_char                    *last;
+    ngx_str_t                  path, saved;
+    ngx_file_info_t            fi;
+    ngx_http_core_loc_conf_t  *clcf;
 
-    static u_char name[] = "if";
+    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
 
-    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                   "http dav_ext if \"%V\"", uri);
+    if (clcf->alias
+        && (uri->len != r->uri.len
+            || ngx_memcmp(uri->data, r->uri.data, uri->len) != 0))
+    {
+        /* only a resource of the same location can be mapped with alias */
 
-    part = &r->headers_in.headers.part;
-    header = part->elts;
-
-    for (i = 0; /* void */ ; i++) {
-
-        if (i >= part->nelts) {
-            if (part->next == NULL) {
-                break;
-            }
-
-            part = part->next;
-            header = part->elts;
-            i = 0;
-        }
-
-        for (n = 0; n < sizeof(name) - 1 && n < header[i].key.len; n++) {
-            ch = header[i].key.data[n];
-
-            if (ch >= 'A' && ch <= 'Z') {
-                ch |= 0x20;
-            }
-
-            if (name[n] != ch) {
-                break;
-            }
-        }
-
-        if (n == sizeof(name) - 1 && n == header[i].key.len) {
-            p = header[i].value.data;
-            tag = r->uri;
-
-            while (*p != '\0') {
-                ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                               "http dav_ext if list \"%s\"", p);
-
-                while (*p == ' ') { p++; }
-
-                if (*p == '<') {
-                    tag.data = ++p;
-
-                    while (*p != '\0' && *p != '>') { p++; }
-
-                    if (*p == '\0') {
-                        break;
-                    }
-
-                    tag.len = p++ - tag.data;
-
-                    (void) ngx_http_dav_ext_strip_uri(r, &tag);
-
-                    while (*p == ' ') { p++; }
-                }
-
-                if (*p != '(') {
-                    break;
-                }
-
-                p++;
-
-                if (tag.len == 0
-                    || tag.len > uri->len
-                    || (tag.len < uri->len && tag.data[tag.len - 1] != '/')
-                    || ngx_memcmp(tag.data, uri->data, tag.len))
-                {
-                    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                                   "http dav_ext if tag mismatch \"%V\"", &tag);
-
-                    while (*p != '\0' && *p != ')') { p++; }
-
-                    if (*p == ')') {
-                        p++;
-                    }
-
-                    continue;
-                }
-
-                while (*p != '\0') {
-                    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                                   "http dav_ext if condition \"%s\"", p);
-
-                    while (*p == ' ') { p++; }
-
-                    if (ngx_strncmp(p, "Not", 3) == 0) {
-                        p += 3;
-                        while (*p == ' ') { p++; }
-                        goto next;
-                    }
-
-                    if (*p == '[') {
-                        p++;
-                        while (*p != '\0' && *p != ']') { p++; }
-                        goto next;
-                    }
-
-                    if (ngx_strncmp(p, "<urn:", 5)) {
-                        goto next;
-                    }
-
-                    p += 5;
-                    token = 0;
-
-                    for (n = 0; n < 8; n++) {
-                        ch = *p++;
-
-                        if (ch >= '0' && ch <= '9') {
-                            token = token * 16 + (ch - '0');
-                            continue;
-                        }
-
-                        ch = (u_char) (ch | 0x20);
-
-                        if (ch >= 'a' && ch <= 'f') {
-                            token = token * 16 + (ch - 'a' + 10);
-                            continue;
-                        }
-
-                        goto next;
-                    }
-
-                    if (*p != '>') {
-                        goto next;
-                    }
-
-                    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                                   "http dav_ext if token: %uxD", token);
-
-                    return token;
-
-                next:
-
-                    while (*p != '\0' && *p != ' ' && *p != ')') { p++; }
-
-                    if (*p == ')') {
-                        p++;
-                        break;
-                    }
-                }
-            }
-
-            ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                           "http dav_ext if header mismatch");
+        if (clcf->alias == NGX_MAX_SIZE_T_VALUE
+            || uri->len < clcf->alias
+            || ngx_memcmp(uri->data, r->uri.data, clcf->alias) != 0)
+        {
+            return NGX_DECLINED;
         }
     }
 
-    return 0;
+    saved = r->uri;
+    r->uri = *uri;
+
+    last = ngx_http_map_uri_to_path(r, &path, &root, 0);
+
+    r->uri = saved;
+
+    if (last == NULL) {
+        return NGX_ERROR;
+    }
+
+    if (ngx_file_info(path.data, &fi) == NGX_FILE_ERROR) {
+        return NGX_DECLINED;
+    }
+
+    ngx_str_null(etag);
+
+    if (ngx_is_dir(&fi)) {
+        return NGX_OK;
+    }
+
+    etag->data = ngx_pnalloc(r->pool,
+                             NGX_TIME_T_LEN + NGX_OFF_T_LEN + sizeof("\"-\""));
+    if (etag->data == NULL) {
+        return NGX_ERROR;
+    }
+
+    /* same format as ngx_http_set_etag() */
+
+    etag->len = ngx_sprintf(etag->data, "\"%xT-%xO\"", ngx_file_mtime(&fi),
+                            ngx_file_size(&fi))
+                - etag->data;
+
+    return NGX_OK;
 }
 
 
@@ -1925,6 +2801,10 @@ ngx_http_dav_ext_format_propfind(ngx_http_request_t *r, u_char *dst,
     static u_char supportedlock[] =
         "<D:lockentry>\n"
         "<D:lockscope><D:exclusive/></D:lockscope>\n"
+        "<D:locktype><D:write/></D:locktype>\n"
+        "</D:lockentry>\n"
+        "<D:lockentry>\n"
+        "<D:lockscope><D:shared/></D:lockscope>\n"
         "<D:locktype><D:write/></D:locktype>\n"
         "</D:lockentry>\n";
 
@@ -2119,42 +2999,52 @@ static uintptr_t
 ngx_http_dav_ext_format_lockdiscovery(ngx_http_request_t *r, u_char *dst,
     ngx_http_dav_ext_entry_t *entry)
 {
-    size_t  len;
-    time_t  now;
+    size_t                         len;
+    time_t                         now;
+    ngx_uint_t                     i;
+    ngx_http_dav_ext_lock_info_t  *info;
 
-    if (dst == NULL) {
-        if (entry->lock_token == 0) {
+    if (entry->locks == NULL) {
+        if (dst == NULL) {
             return sizeof("<D:lockdiscovery/>\n") - 1;
         }
 
-        len = sizeof("<D:lockdiscovery>\n"
-                     "<D:activelock>\n"
-                     "<D:locktype><D:write/></D:locktype>\n"
-                     "<D:lockscope><D:exclusive/></D:lockscope>\n"
-                     "<D:depth>infinity</D:depth>\n"
-                     "<D:timeout>Second-</D:timeout>\n"
-                     "<D:locktoken><D:href></D:href></D:locktoken>\n"
-                     "<D:lockroot><D:href></D:href></D:lockroot>\n"
-                     "</D:activelock>\n"
-                     "</D:lockdiscovery>\n") - 1;
-
-        /* timeout */
-        len += NGX_TIME_T_LEN;
-
-        /* token */
-        len += ngx_http_dav_ext_format_token(NULL, entry->lock_token, 0);
-
-        /* lockroot */
-        len += entry->lock_root.len + ngx_escape_html(NULL,
-                                                      entry->lock_root.data,
-                                                      entry->lock_root.len);
-        return len;
-    }
-
-    if (entry->lock_token == 0) {
         dst = ngx_cpymem(dst, "<D:lockdiscovery/>\n",
                          sizeof("<D:lockdiscovery/>\n") - 1);
         return (uintptr_t) dst;
+    }
+
+    info = entry->locks->elts;
+
+    if (dst == NULL) {
+        len = sizeof("<D:lockdiscovery>\n"
+                     "</D:lockdiscovery>\n") - 1;
+
+        for (i = 0; i < entry->locks->nelts; i++) {
+            len += sizeof("<D:activelock>\n"
+                          "<D:locktype><D:write/></D:locktype>\n"
+                          "<D:lockscope><D:exclusive/></D:lockscope>\n"
+                          "<D:depth>infinity</D:depth>\n"
+                          "<D:timeout>Second-</D:timeout>\n"
+                          "<D:locktoken><D:href></D:href></D:locktoken>\n"
+                          "<D:lockroot><D:href></D:href></D:lockroot>\n"
+                          "</D:activelock>\n") - 1;
+
+            /* owner */
+            len += info[i].owner.len;
+
+            /* timeout */
+            len += NGX_TIME_T_LEN;
+
+            /* token */
+            len += ngx_http_dav_ext_format_token(NULL, info[i].token, 0);
+
+            /* lockroot */
+            len += info[i].root.len + ngx_escape_html(NULL, info[i].root.data,
+                                                      info[i].root.len);
+        }
+
+        return len;
     }
 
     now = ngx_time();
@@ -2162,36 +3052,43 @@ ngx_http_dav_ext_format_lockdiscovery(ngx_http_request_t *r, u_char *dst,
     dst = ngx_cpymem(dst, "<D:lockdiscovery>\n",
                      sizeof("<D:lockdiscovery>\n") - 1);
 
-    dst = ngx_cpymem(dst, "<D:activelock>\n",
-                     sizeof("<D:activelock>\n") - 1);
+    for (i = 0; i < entry->locks->nelts; i++) {
 
-    dst = ngx_cpymem(dst, "<D:locktype><D:write/></D:locktype>\n",
-                     sizeof("<D:locktype><D:write/></D:locktype>\n") - 1);
+        dst = ngx_cpymem(dst, "<D:activelock>\n",
+                         sizeof("<D:activelock>\n") - 1);
 
-    dst = ngx_cpymem(dst, "<D:lockscope><D:exclusive/></D:lockscope>\n",
-                     sizeof("<D:lockscope><D:exclusive/></D:lockscope>\n") - 1);
+        dst = ngx_cpymem(dst, "<D:locktype><D:write/></D:locktype>\n",
+                         sizeof("<D:locktype><D:write/></D:locktype>\n") - 1);
 
-    dst = ngx_sprintf(dst, "<D:depth>%s</D:depth>\n",
-                      entry->lock_infinite ? "infinity" : "0");
+        dst = ngx_sprintf(dst, "<D:lockscope><D:%s/></D:lockscope>\n",
+                          info[i].shared ? "shared" : "exclusive");
 
-    dst = ngx_sprintf(dst, "<D:timeout>Second-%T</D:timeout>\n",
-                      entry->lock_expire - now);
+        dst = ngx_sprintf(dst, "<D:depth>%s</D:depth>\n",
+                          info[i].infinite ? "infinity" : "0");
 
-    dst = ngx_cpymem(dst, "<D:locktoken><D:href>",
-                     sizeof("<D:locktoken><D:href>") - 1);
-    dst = (u_char *) ngx_http_dav_ext_format_token(dst, entry->lock_token, 0);
-    dst = ngx_cpymem(dst, "</D:href></D:locktoken>\n",
-                     sizeof("</D:href></D:locktoken>\n") - 1);
+        if (info[i].owner.len) {
+            dst = ngx_cpymem(dst, info[i].owner.data, info[i].owner.len);
+        }
 
-    dst = ngx_cpymem(dst, "<D:lockroot><D:href>",
-                     sizeof("<D:lockroot><D:href>") - 1);
-    dst = (u_char *) ngx_escape_html(dst, entry->lock_root.data,
-                                     entry->lock_root.len);
-    dst = ngx_cpymem(dst, "</D:href></D:lockroot>\n",
-                     sizeof("</D:href></D:lockroot>\n") - 1);
+        dst = ngx_sprintf(dst, "<D:timeout>Second-%T</D:timeout>\n",
+                          ngx_max(info[i].expire - now, 0));
 
-    dst = ngx_cpymem(dst, "</D:activelock>\n",
-                     sizeof("</D:activelock>\n") - 1);
+        dst = ngx_cpymem(dst, "<D:locktoken><D:href>",
+                         sizeof("<D:locktoken><D:href>") - 1);
+        dst = (u_char *) ngx_http_dav_ext_format_token(dst, info[i].token, 0);
+        dst = ngx_cpymem(dst, "</D:href></D:locktoken>\n",
+                         sizeof("</D:href></D:locktoken>\n") - 1);
+
+        dst = ngx_cpymem(dst, "<D:lockroot><D:href>",
+                         sizeof("<D:lockroot><D:href>") - 1);
+        dst = (u_char *) ngx_escape_html(dst, info[i].root.data,
+                                         info[i].root.len);
+        dst = ngx_cpymem(dst, "</D:href></D:lockroot>\n",
+                         sizeof("</D:href></D:lockroot>\n") - 1);
+
+        dst = ngx_cpymem(dst, "</D:activelock>\n",
+                         sizeof("</D:activelock>\n") - 1);
+    }
 
     dst = ngx_cpymem(dst, "</D:lockdiscovery>\n",
                      sizeof("</D:lockdiscovery>\n") - 1);
